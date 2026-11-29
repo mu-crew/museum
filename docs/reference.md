@@ -167,7 +167,9 @@ These environment variables are for tests and unusual layouts:
 | `CODEX_HOME` | `~/.codex` | codex's sessions, in `sessions/` |
 | `CURSOR_HOME` | `~/.cursor` | cursor-agent transcripts, in `projects/*/agent-transcripts/` |
 | `MUSEUM_TIMER_KIND` | `launchd` on macOS, else `systemd` | Which timer `museum timer` installs |
-| `MUSEUM_SYNC` | `bin/museum-sync` beside the extension | Script the extension runs as `museum hook pi`, and `museum` runs |
+| `MUSEUM_SYNC` | `bin/museum-sync` beside `museum` (pi's extension: the one beside the `museum` on PATH, else beside itself) | Script the extension runs as `museum hook pi`, and `museum` runs |
+| `MUSEUM_NO_INDEX` | unset | `1` makes `museum-search` read the files, not the turn index |
+| `MUSEUM_LIMIT` | `20` | Default `--limit` of `museum-search find` |
 
 pi's extension reads the environment of the pi process (for the state folder it shows, and `MUSEUM_SYNC`). The timer and `#(museum tick)`, which do every sync, read the environment of launchd, systemd or the tmux server; `museum timer install` copies `XDG_STATE_HOME` and `MUSEUM_STATE_DIR` into the timer when they are set, so its syncs share pi's state folder, and `PI_SESSIONS_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `CURSOR_HOME` when they are set and not empty, so they back up the sessions those harnesses write. Set them before `museum init`, or run `museum timer install` again after changing them. A status line's `#(museum tick)` gets none of these unless they are in tmux's global environment: if you move a harness's folder, also run `tmux set-environment -g CLAUDE_CONFIG_DIR "$CLAUDE_CONFIG_DIR"` (likewise `PI_SESSIONS_DIR`, `CODEX_HOME`, `CURSOR_HOME`), or set them before the tmux server starts.
 
