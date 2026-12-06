@@ -1262,7 +1262,7 @@ def machines() -> int:
     latest = max((release(v) for _, v, _, _ in rows if v), default=())
 
     def day(t: float) -> str:
-        return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"  # noqa: DTZ006
+        return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"
 
     table: list[list[object]] = []
     for host, version, doc, when in rows:
