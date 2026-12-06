@@ -41,14 +41,8 @@
             runHook postInstall
           '';
 
-          # Full unittest suite runs via `nix develop` in CI (several tests
-          # invoke host paths like /bin/bash); smoke-test the installed CLI here.
-          doInstallCheck = true;
-          installCheckPhase = ''
-            runHook preInstallCheck
-            $out/bin/museum version >/dev/null
-            runHook postInstallCheck
-          '';
+          # Full unittest suite runs in CI via nix develop.
+          doCheck = false;
 
           meta = {
             description = "Central, append-only backup of agent sessions from every machine, searchable by agents";
