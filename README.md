@@ -18,7 +18,7 @@ ssh to the store host for an ssh store. The store host needs rsync and any
 `python3`; `rg` there makes search faster.
 
 ```sh
-npm i -g @mu-crew/museum
+npm i -g @mu-crew/museum         # or: nix profile add github:mu-crew/museum (also exposes overlays.default)
 museum init devbox:/data/museum
 pi install npm:@mu-crew/museum   # pi: museum's extension and skill
 ```
