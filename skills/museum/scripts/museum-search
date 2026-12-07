@@ -143,7 +143,7 @@ def tier(line: str) -> int:
 #
 # muse's session format is not known yet: its folder stays out of every
 # command, and rg on the store still finds it.
-HARNESS_FOLDERS = frozenset({"claude", "codex", "cursor-agent", "muse", "pi"})
+HARNESS_FOLDERS = frozenset({"claude", "codex", "cursor-agent", "grok", "muse", "pi"})
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 

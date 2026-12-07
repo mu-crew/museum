@@ -298,17 +298,15 @@ def pi_sessions(env: Mapping[str, str]) -> Path:
 
 
 def harness_sources(env: Mapping[str, str]) -> tuple[Source, ...]:
-    """Where claude, codex and cursor-agent keep sessions, honouring their own
-    home variables. cursor-agent's live SQLite chats are not copied; its
-    greppable agent-transcripts under projects/ are. Muse Code's store is not
-    known yet."""
+    """Where claude, codex and grok keep sessions, honouring their own
+    home variables. Muse Code's store is not known yet."""
     claude = Path(env.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     codex = Path(env.get("CODEX_HOME") or HOME / ".codex")
-    cursor = Path(env.get("CURSOR_HOME") or HOME / ".cursor")
+    grok = Path(env.get("GROK_HOME") or HOME / ".grok")
     return (
         Source("claude", claude / "projects"),
         Source("codex", codex / "sessions"),
-        Source("cursor-agent", cursor / "projects"),
+        Source("grok", grok / "sessions"),
     )
 
 
@@ -510,8 +508,7 @@ CODEX_OUTPUT = ("output", "aggregated_output", "formatted_output", "stdout", "st
 MARKERS = {
     "claude": (b'"api-request', b'"file-history-snapshot"'),
     "codex": tuple(f'"{key}"'.encode() for key in sorted(CODEX_DROP)),
-    # Real transcripts use `"type":"turn_ended"`; tests also cover role=.
-    "cursor-agent": (b'"turn_ended"',),
+    "grok": (),
 }
 
 
@@ -572,19 +569,8 @@ def filter_entry(harness: str, entry: object) -> tuple[bool, bool]:
         changed = strip(entry, CODEX_DROP)
         for key in CODEX_OUTPUT:
             capped(entry.get("payload"), key)
-    elif harness == "cursor-agent":
-        # Observed Cursor JSONL uses type=turn_ended; role= was only a guess.
-        if entry.get("type") == "turn_ended" or entry.get("role") == "turn_ended":
-            return False, False
-        message = entry.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        for block in content if isinstance(content, list) else []:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") == "tool_use":
-                capped(block, "input")
-            elif block.get("type") == "tool_result":
-                capped(block, "content")
+    elif harness == "grok":
+        capped(entry, "content")
     return True, changed
 
 
@@ -636,15 +622,15 @@ def destination(source: Source, src: Path) -> str | None:
     if source.harness == "codex":
         project = codex_project(src)
         return None if project is None else f"codex/{project}/{src.name}"
-    if source.harness == "cursor-agent":
-        # <project>/agent-transcripts/<id>/<id>.jsonl → cursor-agent/<project>/<id>.jsonl
+    if source.harness == "grok":
+        # <encoded-cwd>/<id>/updates.jsonl → grok/<encoded-cwd>/<id>.jsonl
         try:
             parts = src.relative_to(source.root).parts
         except ValueError:
             return None
-        if len(parts) != 4 or parts[1] != "agent-transcripts" or parts[3] != f"{parts[2]}.jsonl":
+        if len(parts) != 3 or parts[2] != "updates.jsonl":
             return None
-        return f"cursor-agent/{parts[0]}/{parts[3]}"
+        return f"grok/{parts[0]}/{parts[1]}.jsonl"
     # claude's own folders are already per project; subagents stay beside
     # their session, in <uuid>/subagents/.
     return f"{source.harness}/{src.relative_to(source.root).as_posix()}"
@@ -721,7 +707,7 @@ def stage(state: Path, sources: tuple[Source, ...], hooks: Path) -> None:
 
 # --- `museum hook HARNESS`: the meta record and the flush stamp ---
 
-HOOKED = ("claude", "codex", "cursor-agent", "muse", "pi")
+HOOKED = ("claude", "codex", "grok", "muse", "pi")
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -772,12 +758,12 @@ def process_table() -> dict[int, tuple[int, str]]:
 
 # Every harness's process names, as mu's chain walk knows them. A launcher and
 # its binary (`codex < codex.real`) are one harness.
-HARNESSES = frozenset({"claude", "codex", "cursor-agent", "muse", "pi"})
+HARNESSES = frozenset({"claude", "codex", "grok", "muse", "pi"})
 
 
 def harness_of(args: str) -> str | None:
     """The harness a process runs, by argv, not by process name: pi and
-    cursor-agent can run as `node` or `bun`, with the harness in the script's
+    grok can run under `node` or `bun`, with the harness in the script's
     path."""
     words = args.split(maxsplit=2)
     if not words:
@@ -787,8 +773,12 @@ def harness_of(args: str) -> str | None:
         if len(words) < 2:
             return None
         script = Path(words[1])
+        if "xai-grok-agent-host" in script.stem or ".grok" in script.parts:
+            return "grok"
         return next((n for n in (script.stem, *script.parts) if n in HARNESSES), None)
     name = exe.name.removesuffix(".real")
+    if name == "agent-host":
+        return "grok"
     return name if name in HARNESSES else None
 
 
@@ -952,10 +942,6 @@ def hook(harness: str, stdin: TextIO) -> int:
             write_meta(harness, payload, os.environ)
     except Exception as e:  # noqa: BLE001 (a hook never breaks a turn)
         print(f"museum: hook {harness}: {type(e).__name__}: {e}", file=sys.stderr)
-    # cursor-agent treats empty stdout as a failed hook (`empty_stdout`);
-    # murmur and muzzle reply `{}` for the same reason.
-    if harness == "cursor-agent":
-        print("{}")
     return 0
 
 
@@ -1142,7 +1128,7 @@ HOOK_TARGETS: dict[str, tuple[str | None, str, str, str, tuple[str, ...]]] = {
         ("SessionStart",),
     ),
     "codex": ("CODEX_HOME", ".codex", "hooks.json", "grouped", ("SessionStart",)),
-    "cursor-agent": (None, ".cursor", "hooks.json", "flat", ("sessionStart",)),
+    "grok": ("GROK_HOME", ".grok", "hooks/hooks.json", "grouped", ("SessionStart",)),
     "muse": (None, ".config/muse", "settings.json", "grouped", ("SessionStart",)),
 }
 # museum's handlers: `museum ...`, and a path to museum or museum-sync, which
@@ -1309,25 +1295,12 @@ def link(dest: Path, target: Path, what: str) -> None:
 
 def install_skills(env: Mapping[str, str]) -> None:
     """The skill, linked into each harness that reads its own skills folder.
-    cursor-agent also reads ~/.claude/skills and ~/.codex/skills (literal home
-    paths), so it gets its own link only when neither holds the skill. pi
-    loads it from the pi package; Muse installs skills with `muse skills`."""
+    pi loads it from the pi package; Muse installs skills with `muse skills`."""
     skill = ROOT / "skills" / "museum"
-    for harness in ("claude", "codex"):
+    for harness in ("claude", "codex", "grok"):
         folder = harness_dir(harness, env)
         if folder.is_dir():
             link(folder / "skills" / "museum", skill, f"{harness} skill")
-    cursor = Path.home() / ".cursor"
-    covered = any(
-        (Path.home() / d / "skills/museum/SKILL.md").is_file() for d in (".claude", ".codex")
-    )
-    if cursor.is_dir():
-        mine = cursor / "skills" / "museum"
-        if not covered:
-            link(mine, skill, "cursor-agent skill")
-        elif mine.is_symlink():
-            mine.unlink()
-            print(f"removed {mine}: cursor-agent reads the claude or codex copy")
     # Older installs linked these into pi's discovery paths; with the package,
     # pi would load museum twice. Never put the skill back in ~/.agents/skills.
     # Before 0.2 the sync kept its bookkeeping in ~/.cache/museum.
@@ -1701,7 +1674,7 @@ def timer_env(env: Mapping[str, str]) -> dict[str, str]:
         "PI_SESSIONS_DIR",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
-        "CURSOR_HOME",
+        "GROK_HOME",
     ):
         if env.get(name):
             out[name] = env[name]

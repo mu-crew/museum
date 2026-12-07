@@ -51,7 +51,7 @@ class Sandbox(unittest.TestCase):
             # claude, codex or cursor-agent sessions.
             "CLAUDE_CONFIG_DIR": str(self.dir / "claude"),
             "CODEX_HOME": str(self.dir / "codex"),
-            "CURSOR_HOME": str(self.dir / "cursor"),
+            "GROK_HOME": str(self.dir / "grok"),
             **extra,
         }
 
@@ -498,7 +498,7 @@ class Init(unittest.TestCase):
         claude.write_text(
             json.dumps({"model": "x", "hooks": {"SessionStart": [{"hooks": [other, old]}]}})
         )
-        (self.home / ".cursor").mkdir()
+        (self.home / ".grok").mkdir()
         self.assertEqual(self.init(str(self.store), "box").returncode, 0)
         doc = json.loads(claude.read_text())
         self.assertEqual(doc["model"], "x")
@@ -508,10 +508,10 @@ class Init(unittest.TestCase):
         )
         # Hooks start no syncs, so museum has no SessionEnd entry.
         self.assertNotIn("SessionEnd", doc["hooks"])
-        cursor = json.loads((self.home / ".cursor/hooks.json").read_text())
-        self.assertEqual(cursor["version"], 1)
+        grok = json.loads((self.home / ".grok/hooks/hooks.json").read_text())
         self.assertEqual(
-            cursor["hooks"], {"sessionStart": [{"command": "museum hook cursor-agent"}]}
+            grok["hooks"],
+            {"SessionStart": [{"hooks": [{"type": "command", "command": "museum hook grok"}]}]},
         )
         # Harnesses not set up here get nothing, unless asked for.
         self.assertFalse((self.home / ".codex").exists())
@@ -614,20 +614,16 @@ class Init(unittest.TestCase):
 
     def test_skills_and_older_installs_leftovers(self) -> None:
         (self.home / ".codex").mkdir()
-        (self.home / ".cursor").mkdir()
+        (self.home / ".grok").mkdir()
         agents = self.home / ".agents/skills/museum"
         agents.parent.mkdir(parents=True)
         agents.symlink_to(ROOT / "skills/museum")
-        cursor = self.home / ".cursor/skills/museum"
-        cursor.parent.mkdir(parents=True)
-        cursor.symlink_to(ROOT / "skills/museum")  # before codex held it
         cache = self.home / ".cache/museum"
         cache.mkdir(parents=True)
         (cache / "last-start").write_text("1\n")
         self.assertEqual(self.init(str(self.store), "box").returncode, 0)
         self.assertEqual((self.home / ".codex/skills/museum").readlink(), ROOT / "skills/museum")
-        # cursor-agent reads codex's copy, so it gets none of its own.
-        self.assertFalse(cursor.is_symlink())
+        self.assertEqual((self.home / ".grok/skills/museum").readlink(), ROOT / "skills/museum")
         self.assertFalse(agents.is_symlink())
         self.assertFalse(cache.exists())
 

@@ -2,7 +2,7 @@
 """museum: the one command that tmux, timers and harness hooks call.
 
   museum tick            start a sync, detached, if sessions changed; prints nothing
-  museum hook HARNESS    a harness hook (claude, codex, cursor-agent, muse, pi); payload on stdin
+  museum hook HARNESS    a harness hook (claude, codex, grok, muse, pi); payload on stdin
   museum sync [ARGS]     museum-sync, in the foreground (--now, --if-due)
   museum timer install   run `museum tick` every 5 minutes (launchd or systemd)
   museum timer remove    stop and remove that timer

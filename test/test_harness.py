@@ -84,25 +84,9 @@ CODEX_SESSION = [
 ROLLOUT = "rollout-2026-11-05T10-00-00-c0de.jsonl"
 
 
-CURSOR_SESSION = [
-    {
-        "role": "user",
-        "message": {"content": [{"type": "text", "text": "hi from cursor"}]},
-    },
-    {
-        "role": "assistant",
-        "message": {
-            "content": [
-                {"type": "text", "text": "running"},
-                {
-                    "type": "tool_use",
-                    "name": "Shell",
-                    "input": {"command": "x" * (2 * CAP)},
-                },
-            ]
-        },
-    },
-    {"type": "turn_ended", "status": "success"},
+GROK_SESSION = [
+    {"type": "user", "content": "hi from grok"},
+    {"type": "assistant", "content": "x" * (2 * CAP)},
 ]
 
 
@@ -117,26 +101,20 @@ class Harness(Sandbox):
         self.claude_file = self.projects / f"{SID}.jsonl"
         self.subagent = self.projects / SID / "subagents" / "agent-a1.jsonl"
         self.codex_file = self.dir / "codex" / "sessions" / "2026" / "11" / "05" / ROLLOUT
-        self.cursor_file = (
-            self.dir
-            / "cursor"
-            / "projects"
-            / "tmp-work-proj"
-            / "agent-transcripts"
-            / SID
-            / f"{SID}.jsonl"
+        self.grok_file = (
+            self.dir / "grok" / "sessions" / "%2Ftmp%2Fwork%2Fproj" / SID / "updates.jsonl"
         )
         for path, body in (
             (self.claude_file, jsonl(*CLAUDE_SESSION)),
             (self.subagent, jsonl({"type": "user", "message": {"role": "user", "content": "sub"}})),
             (self.codex_file, jsonl(*CODEX_SESSION)),
-            (self.cursor_file, jsonl(*CURSOR_SESSION)),
+            (self.grok_file, jsonl(*GROK_SESSION)),
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body)
-        # Noise under projects/ that must not be staged.
-        noise = self.dir / "cursor" / "projects" / "tmp-work-proj" / "other.jsonl"
-        noise.write_text('{"role":"user","message":{"content":"skip me"}}\n')
+        # Noise under sessions/ that must not be staged.
+        noise = self.dir / "grok" / "sessions" / "%2Ftmp%2Fwork%2Fproj" / "prompt_history.jsonl"
+        noise.write_text('{"prompt":"skip me"}\n')
         self.box = self.store / "box"
 
     def env(self, **extra: str) -> dict[str, str]:
@@ -150,7 +128,7 @@ class Harness(Sandbox):
     def age_sources(self, seconds: float = 700) -> None:
         """Every session file and meta record, `seconds` old."""
         old = time.time() - seconds
-        for root in (self.src, self.dir / "claude", self.dir / "codex", self.dir / "cursor"):
+        for root in (self.src, self.dir / "claude", self.dir / "codex", self.dir / "grok"):
             for f in root.rglob("*"):
                 os.utime(f, (old, old))
         for f in (self.state / "meta").rglob("*") if (self.state / "meta").is_dir() else ():
@@ -184,13 +162,15 @@ class Store(Harness):
         self.assertEqual(r.returncode, 0, r.stderr)
         claude = self.box / "claude" / "-work-proj" / f"{SID}.jsonl"
         codex = self.box / "codex" / "-work-proj" / ROLLOUT
-        cursor = self.box / "cursor-agent" / "tmp-work-proj" / f"{SID}.jsonl"
+        grok = self.box / "grok" / "%2Ftmp%2Fwork%2Fproj" / f"{SID}.jsonl"
         self.assertTrue(
             (self.box / "claude" / "-work-proj" / SID / "subagents" / "agent-a1.jsonl").exists()
         )
         self.assertTrue((self.box / "pi" / "--proj--" / "s1.jsonl").exists())
-        self.assertTrue(cursor.exists())
-        self.assertFalse((self.box / "cursor-agent" / "tmp-work-proj" / "other.jsonl").exists())
+        self.assertTrue(grok.exists())
+        self.assertFalse(
+            (self.box / "grok" / "%2Ftmp%2Fwork%2Fproj" / "prompt_history.jsonl").exists()
+        )
 
         kept = self.records(claude)
         self.assertEqual([r["type"] for r in kept], ["user", "user", "assistant"])
@@ -213,10 +193,9 @@ class Store(Harness):
         self.assertEqual(payloads[2]["message"], "summary")
         self.assertLess(len(payloads[3]["output"].encode()), CAP + 100)
 
-        cursor_kept = self.records(cursor)
-        self.assertEqual([r["role"] for r in cursor_kept], ["user", "assistant"])
-        self.assertNotIn("turn_ended", cursor.read_text())
-        cut = cursor_kept[1]["message"]["content"][1]["input"]
+        grok_kept = self.records(grok)
+        self.assertEqual([r["type"] for r in grok_kept], ["user", "assistant"])
+        cut = grok_kept[1]["content"]
         self.assertIsInstance(cut, str)
         self.assertIn(f"[museum: cut at {CAP} of", cut)
         self.assertLess(len(cut.encode()), CAP + 100)
@@ -248,7 +227,7 @@ class Store(Harness):
         self.assertEqual(self.state_field("status"), "ok")
         self.assertEqual(
             sorted(p.name for p in self.box.iterdir()),
-            [".museum", "claude", "codex", "cursor-agent"],
+            [".museum", "claude", "codex", "grok"],
         )
 
     def test_meta_record_reaches_the_store(self) -> None:
@@ -443,7 +422,7 @@ class Migrate(Harness):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(
             sorted(p.name for p in self.box.iterdir()),
-            [".museum", "claude", "codex", "cursor-agent", "pi"],
+            [".museum", "claude", "codex", "grok", "pi"],
         )
         pi = self.box / "pi"
         self.assertTrue((pi / "--gone--" / "s0.jsonl").exists())
@@ -501,32 +480,17 @@ class Filter(unittest.TestCase):
         self.assertEqual(
             sync.filter_line("codex", nested), b'{"payload":{"content":[{"type":"reasoning"}]}}\n'
         )
-        self.assertIsNone(sync.filter_line("cursor-agent", b'{"role":"turn_ended"}\n'))
-        self.assertIsNone(
-            sync.filter_line("cursor-agent", b'{"type":"turn_ended","status":"success"}\n')
-        )
-        fat = {
-            "role": "assistant",
-            "message": {
-                "content": [
-                    {"type": "tool_use", "name": "Shell", "input": {"command": "z" * (CAP + 1)}}
-                ]
-            },
-        }
-        cut_c = json.loads(
-            sync.filter_line("cursor-agent", json.dumps(fat).encode() + b"\n") or b""
-        )
-        self.assertIn("[museum: cut at", cut_c["message"]["content"][0]["input"])
+        fat = {"type": "assistant", "content": "z" * (CAP + 1)}
+        cut_g = json.loads(sync.filter_line("grok", json.dumps(fat).encode() + b"\n") or b"")
+        self.assertIn("[museum: cut at", cut_g["content"])
 
-    def test_cursor_agent_destination(self) -> None:
-        root = self.dir / "cursor" / "projects"
-        source = sync.Source("cursor-agent", root)
-        good = root / "proj" / "agent-transcripts" / SID / f"{SID}.jsonl"
-        self.assertEqual(sync.destination(source, good), f"cursor-agent/proj/{SID}.jsonl")
-        self.assertIsNone(sync.destination(source, root / "proj" / "other.jsonl"))
-        self.assertIsNone(
-            sync.destination(source, root / "proj" / "agent-transcripts" / SID / "other.jsonl")
-        )
+    def test_grok_destination(self) -> None:
+        root = self.dir / "grok" / "sessions"
+        source = sync.Source("grok", root)
+        good = root / "proj" / SID / "updates.jsonl"
+        self.assertEqual(sync.destination(source, good), f"grok/proj/{SID}.jsonl")
+        self.assertIsNone(sync.destination(source, root / "proj" / "prompt_history.jsonl"))
+        self.assertIsNone(sync.destination(source, root / "proj" / SID / "chat_history.jsonl"))
 
     def test_every_api_request_record_type_is_dropped(self) -> None:
         for kind in (
@@ -777,20 +741,20 @@ class Hook(Harness):
                 self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertFalse((self.state / "meta").exists())
 
-    def test_cursor_agent_meta_uses_workspace_roots(self) -> None:
+    def test_grok_meta_records_session_start(self) -> None:
         root = str(self.repo)
         payload = {
-            "hook_event_name": "sessionStart",
+            "hook_event_name": "SessionStart",
             "session_id": SID,
-            "workspace_roots": [root],
+            "cwd": root,
         }
-        r = self.hook("cursor-agent", payload, MU_AGENT_NAME="c1")
-        self.assertEqual((r.returncode, r.stdout), (0, "{}\n"))
-        record = json.loads((self.state / "meta" / "cursor-agent" / f"{SID}.json").read_text())
+        r = self.hook("grok", payload, MU_AGENT_NAME="g1")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        record = json.loads((self.state / "meta" / "grok" / f"{SID}.json").read_text())
         self.assertEqual(record["cwd"], root)
-        self.assertEqual(record["agent"], "c1")
-        end = self.hook("cursor-agent", {"hook_event_name": "sessionEnd"})
-        self.assertEqual((end.returncode, end.stdout), (0, "{}\n"))
+        self.assertEqual(record["agent"], "g1")
+        end = self.hook("grok", {"hook_event_name": "SessionEnd"})
+        self.assertEqual((end.returncode, end.stdout), (0, ""))
 
 
 class Launcher(unittest.TestCase):
@@ -962,7 +926,7 @@ class Timer(Harness):
         # harnesses write, not those under the default folders.
         self.assertEqual(job["EnvironmentVariables"]["CLAUDE_CONFIG_DIR"], str(self.dir / "claude"))
         self.assertEqual(job["EnvironmentVariables"]["CODEX_HOME"], str(self.dir / "codex"))
-        self.assertEqual(job["EnvironmentVariables"]["CURSOR_HOME"], str(self.dir / "cursor"))
+        self.assertEqual(job["EnvironmentVariables"]["GROK_HOME"], str(self.dir / "grok"))
         self.assertEqual(calls[-1], f"launchctl bootstrap gui/{os.getuid()} {plist}")
         self.run_timer("launchd", "remove")
         self.assertFalse(plist.exists())
@@ -976,7 +940,7 @@ class Timer(Harness):
         self.assertIn(f'Environment="MUSEUM_STATE_DIR={self.state}"', service)
         self.assertIn(f'Environment="CLAUDE_CONFIG_DIR={self.dir / "claude"}"', service)
         self.assertIn(f'Environment="CODEX_HOME={self.dir / "codex"}"', service)
-        self.assertIn(f'Environment="CURSOR_HOME={self.dir / "cursor"}"', service)
+        self.assertIn(f'Environment="GROK_HOME={self.dir / "grok"}"', service)
         self.assertIn("OnUnitActiveSec=300", (units / "museum-tick.timer").read_text())
         self.assertEqual(
             calls,
