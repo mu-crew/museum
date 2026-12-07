@@ -178,7 +178,7 @@ class Session(NamedTuple):
             and parts[-1].startswith("agent-")
         )
         if (
-            top in ("claude", "codex", "cursor-agent")
+            top in ("claude", "codex", "cursor-agent", "grok")
             and parts[2] != "meta"
             and (n == 4 or subagent)
         ):
@@ -205,7 +205,7 @@ class Session(NamedTuple):
         parts = self.path.split("/")
         if self.harness == "pi":
             return [self.id()]
-        if self.harness in ("claude", "cursor-agent"):
+        if self.harness in ("claude", "cursor-agent", "grok"):
             return [parts[3].removesuffix(".jsonl")]
         if self.harness != "codex":
             return []
@@ -322,7 +322,7 @@ def first_stamp(path: Path) -> str:
                 t = stamp(entry) if isinstance(entry, dict) else None
                 if t is not None:
                     return iso(t)
-        if "cursor-agent" in path.parts:
+        if "cursor-agent" in path.parts or "grok" in path.parts:
             return iso(
                 datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)  # noqa: UP017
             )
@@ -716,6 +716,68 @@ def cursor_entries(entry: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def grok_entries(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """One Grok Build transcript line (extracted from session.sqlite) in pi's shape."""
+    role, ts, content = entry.get("role"), entry.get("timestamp"), entry.get("content")
+    if role == "assistant":
+        blocks: list[dict[str, Any]] = []
+        for b in content if isinstance(content, list) else texts(content):
+            block = b.get("type") if isinstance(b, dict) else None
+            if block == "text" and isinstance(b.get("text"), str):
+                blocks.append({"type": "text", "text": b["text"]})
+            elif block == "reasoning" and isinstance(b.get("text"), str) and b["text"]:
+                blocks.append({"type": "thinking", "thinking": b["text"]})
+            elif block == "tool-call":
+                blocks.append(
+                    {
+                        "type": "toolCall",
+                        "id": b.get("toolCallId"),
+                        "name": tool_name(b.get("toolName")),
+                        "arguments": b.get("args"),
+                        "timestamp": ts,
+                    }
+                )
+        return [message(ts, "assistant", blocks)] if blocks else []
+    if role == "user":
+        said = texts(content) if isinstance(content, str) else []
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                said.append({"type": "text", "text": b["text"]})
+        return [message(ts, "user", said)] if said else []
+    if role == "tool":
+        out: list[dict[str, Any]] = []
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool-result":
+                out.append(
+                    message(
+                        ts,
+                        "toolResult",
+                        texts(b.get("result")),
+                        toolCallId=b.get("toolCallId"),
+                        isError=b.get("isError") is True,
+                    )
+                )
+        return out
+    return []
+
+
+def grok_stream(
+    records: Iterable[dict[str, Any]], base: datetime | None = None
+) -> list[dict[str, Any]]:
+    """A Grok Build session in pi's shape; invents one-second steps from base
+    when records have no timestamp."""
+    out: list[dict[str, Any]] = []
+    n = 0
+    start = base or datetime(1970, 1, 1, tzinfo=timezone.utc)  # noqa: UP017
+    for record in records:
+        for entry in grok_entries(record):
+            if entry.get("timestamp") is None:
+                entry = {**entry, "timestamp": iso(start + timedelta(seconds=n))}
+                n += 1
+            out.append(entry)
+    return out
+
+
 def cursor_stream(
     records: Iterable[dict[str, Any]], base: datetime | None = None
 ) -> list[dict[str, Any]]:
@@ -825,12 +887,13 @@ def stream(s: Session) -> Iterator[dict[str, Any]]:
         if meta:
             yield {"type": "custom", "customType": "museum", "data": meta}
         return
-    if s.harness == "cursor-agent":
+    if s.harness in ("cursor-agent", "grok"):
         try:
             base = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)  # noqa: UP017
         except OSError:
             base = None
-        merged = cursor_stream(entries(path), base=base)
+        stream_fn = grok_stream if s.harness == "grok" else cursor_stream
+        merged = stream_fn(entries(path), base=base)
     else:
         streams = {"claude": claude_stream, "codex": codex_stream}
         merged = streams[s.harness](entries(path))
@@ -853,6 +916,7 @@ def normalised(harness: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
         "claude": claude_entries,
         "codex": codex_entries,
         "cursor-agent": cursor_entries,
+        "grok": grok_entries,
     }
     return entries_fn[harness](entry)
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
 import plistlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -85,13 +87,84 @@ ROLLOUT = "rollout-2026-11-05T10-00-00-c0de.jsonl"
 
 
 GROK_SESSION = [
-    {"type": "user", "content": "hi from grok"},
-    {"type": "assistant", "content": "x" * (2 * CAP)},
+    {"role": "system", "content": "huge system prompt"},
+    {"role": "user", "content": [{"type": "text", "text": "hi from grok"}]},
+    {
+        "role": "assistant",
+        "id": "a1",
+        "content": [
+            {"type": "reasoning", "text": "", "signature": "opaque-sig"},
+            {"type": "text", "text": "checking"},
+            {"type": "tool-call", "toolCallId": "tc1", "toolName": "Shell", "args": {"cmd": "ls"}},
+        ],
+    },
+    {
+        "role": "tool",
+        "content": [
+            {
+                "type": "tool-result",
+                "toolCallId": "tc1",
+                "toolName": "Shell",
+                "result": "x" * (2 * CAP),
+                "experimental_content": [{"type": "text", "text": "duplicate"}],
+            }
+        ],
+    },
 ]
 
 
+def write_grok_session(
+    session_dir: Path,
+    sid: str,
+    messages: list[Any],
+    cwd: str | None = "/tmp/work/proj",
+) -> Path:
+    """Write a Grok Build agent-host session.sqlite + meta.json fixture."""
+    session_dir.mkdir(parents=True, exist_ok=True)
+    db_path = session_dir / "session.sqlite"
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
+        )
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS cursorDiskKV"
+            " (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
+        )
+        root_bytes = bytearray()
+        for msg in messages:
+            raw = json.dumps(msg).encode()
+            digest = hashlib.sha256(raw).digest()
+            con.execute(
+                "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
+                (f"agentKv:blob:{digest.hex()}", raw),
+            )
+            root_bytes += b"\x0a\x20" + digest
+        root_hex = hashlib.sha256(bytes(root_bytes)).hexdigest()
+        con.execute(
+            "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
+            (f"agentKv:blob:{root_hex}", bytes(root_bytes)),
+        )
+        manifest = json.dumps({"sessionId": sid, "latestRootBlobIdHex": root_hex})
+        con.execute(
+            "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
+            ("agentHost:sessionManifest", manifest),
+        )
+        con.commit()
+    finally:
+        con.close()
+    if cwd is not None:
+        meta = {
+            "sessionId": sid,
+            "workspacePaths": [cwd],
+            "latestRootBlobIdHex": root_hex,
+        }
+        (session_dir / "meta.json").write_text(json.dumps(meta))
+    return db_path
+
+
 class Harness(Sandbox):
-    """A sandbox with a claude, codex and cursor-agent session beside the pi one."""
+    """A sandbox with a claude, codex and grok session beside the pi one."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -101,19 +174,18 @@ class Harness(Sandbox):
         self.claude_file = self.projects / f"{SID}.jsonl"
         self.subagent = self.projects / SID / "subagents" / "agent-a1.jsonl"
         self.codex_file = self.dir / "codex" / "sessions" / "2026" / "11" / "05" / ROLLOUT
-        self.grok_file = (
-            self.dir / "grok" / "sessions" / "%2Ftmp%2Fwork%2Fproj" / SID / "updates.jsonl"
-        )
+        self.grok_dir = self.dir / "grok" / "agent-host" / "sessions" / SID
+        self.grok_file = write_grok_session(self.grok_dir, SID, GROK_SESSION)
         for path, body in (
             (self.claude_file, jsonl(*CLAUDE_SESSION)),
             (self.subagent, jsonl({"type": "user", "message": {"role": "user", "content": "sub"}})),
             (self.codex_file, jsonl(*CODEX_SESSION)),
-            (self.grok_file, jsonl(*GROK_SESSION)),
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body)
-        # Noise under sessions/ that must not be staged.
+        # Prompt history under sessions/ must not be staged.
         noise = self.dir / "grok" / "sessions" / "%2Ftmp%2Fwork%2Fproj" / "prompt_history.jsonl"
+        noise.parent.mkdir(parents=True, exist_ok=True)
         noise.write_text('{"prompt":"skip me"}\n')
         self.box = self.store / "box"
 
@@ -162,7 +234,7 @@ class Store(Harness):
         self.assertEqual(r.returncode, 0, r.stderr)
         claude = self.box / "claude" / "-work-proj" / f"{SID}.jsonl"
         codex = self.box / "codex" / "-work-proj" / ROLLOUT
-        grok = self.box / "grok" / "%2Ftmp%2Fwork%2Fproj" / f"{SID}.jsonl"
+        grok = self.box / "grok" / "-tmp-work-proj" / f"{SID}.jsonl"
         self.assertTrue(
             (self.box / "claude" / "-work-proj" / SID / "subagents" / "agent-a1.jsonl").exists()
         )
@@ -194,11 +266,56 @@ class Store(Harness):
         self.assertLess(len(payloads[3]["output"].encode()), CAP + 100)
 
         grok_kept = self.records(grok)
-        self.assertEqual([r["type"] for r in grok_kept], ["user", "assistant"])
-        cut = grok_kept[1]["content"]
+        self.assertEqual([r["role"] for r in grok_kept], ["user", "assistant", "tool"])
+        self.assertNotIn("huge system prompt", grok.read_text())
+        self.assertNotIn("opaque-sig", grok.read_text())
+        self.assertNotIn("experimental_content", grok.read_text())
+        cut = grok_kept[2]["content"][0]["result"]
         self.assertIsInstance(cut, str)
         self.assertIn(f"[museum: cut at {CAP} of", cut)
         self.assertLess(len(cut.encode()), CAP + 100)
+
+    def test_grok_append_only_across_compaction(self) -> None:
+        self.assertEqual(self.run_sync().returncode, 0)
+        grok = self.box / "grok" / "-tmp-work-proj" / f"{SID}.jsonl"
+        before = grok.read_text()
+        # Simulate compaction: earlier messages replaced by summary + new turn.
+        compacted = [
+            {"role": "system", "content": "huge system prompt"},
+            {"role": "user", "content": [{"type": "text", "text": "follow-up after compaction"}]},
+        ]
+        write_grok_session(self.grok_dir, SID, compacted)
+        self.assertEqual(self.run_sync().returncode, 0)
+        after = grok.read_text()
+        self.assertTrue(after.startswith(before))
+        self.assertIn("follow-up after compaction", after[len(before) :])
+
+    def test_grok_wal_writes_and_repeated_messages_are_synced(self) -> None:
+        # Enable WAL mode on the Grok session DB and keep a reader open so
+        # subsequent writes stay in session.sqlite-wal without touching the
+        # main session.sqlite file.
+        con = sqlite3.connect(self.grok_file)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.commit()
+        con.close()
+        self.assertEqual(self.run_sync().returncode, 0)
+        grok = self.box / "grok" / "-tmp-work-proj" / f"{SID}.jsonl"
+        before = self.records(grok)
+
+        # Append a repeated message identical to GROK_SESSION[1] while in WAL mode.
+        reader = sqlite3.connect(f"file:{self.grok_file}?mode=ro", uri=True)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM ItemTable").fetchone()
+        try:
+            write_grok_session(self.grok_dir, SID, [*GROK_SESSION, GROK_SESSION[1]])
+            self.assertTrue(Path(f"{self.grok_file}-wal").exists())
+            self.assertEqual(self.run_sync().returncode, 0)
+        finally:
+            reader.close()
+
+        after = self.records(grok)
+        self.assertEqual(len(after), len(before) + 1)
+        self.assertEqual(after[-1], before[0])
 
     def test_a_growing_session_is_appended_and_a_partial_line_waits(self) -> None:
         self.run_sync()
@@ -480,17 +597,40 @@ class Filter(unittest.TestCase):
         self.assertEqual(
             sync.filter_line("codex", nested), b'{"payload":{"content":[{"type":"reasoning"}]}}\n'
         )
-        fat = {"type": "assistant", "content": "z" * (CAP + 1)}
-        cut_g = json.loads(sync.filter_line("grok", json.dumps(fat).encode() + b"\n") or b"")
-        self.assertIn("[museum: cut at", cut_g["content"])
+
+    def test_filter_grok_entry(self) -> None:
+        self.assertIsNone(sync.filter_grok_entry({"role": "system", "content": "sys"}))
+        user = sync.filter_grok_entry({"role": "user", "content": "z" * (CAP + 1)})
+        assert user is not None
+        self.assertIn("[museum: cut at", user["content"])
+        tool = sync.filter_grok_entry(
+            {
+                "role": "tool",
+                "content": [
+                    {
+                        "type": "tool-result",
+                        "toolCallId": "c1",
+                        "toolName": "Shell",
+                        "result": "boom",
+                        "isError": True,
+                        "experimental_content": [{"type": "text", "text": "dup"}],
+                    }
+                ],
+            }
+        )
+        assert tool is not None
+        self.assertEqual(tool["content"][0]["isError"], True)
+        self.assertNotIn("experimental_content", tool["content"][0])
 
     def test_grok_destination(self) -> None:
-        root = self.dir / "grok" / "sessions"
+        root = self.dir / "grok" / "agent-host" / "sessions"
         source = sync.Source("grok", root)
-        good = root / "proj" / SID / "updates.jsonl"
-        self.assertEqual(sync.destination(source, good), f"grok/proj/{SID}.jsonl")
-        self.assertIsNone(sync.destination(source, root / "proj" / "prompt_history.jsonl"))
-        self.assertIsNone(sync.destination(source, root / "proj" / SID / "chat_history.jsonl"))
+        good = write_grok_session(root / SID, SID, GROK_SESSION)
+        self.assertEqual(sync.destination(source, good), f"grok/-tmp-work-proj/{SID}.jsonl")
+        self.assertIsNone(sync.destination(source, root / SID / "meta.json"))
+        no_meta = root / "no-meta-sid"
+        db = write_grok_session(no_meta, "no-meta-sid", GROK_SESSION, cwd=None)
+        self.assertEqual(sync.destination(source, db), "grok/-unknown/no-meta-sid.jsonl")
 
     def test_every_api_request_record_type_is_dropped(self) -> None:
         for kind in (

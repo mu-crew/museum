@@ -604,5 +604,100 @@ class Units(unittest.TestCase):
         self.assertEqual(words[-2:], ["--", "it's"])
 
 
+class GrokSearch(unittest.TestCase):
+    def test_find_read_and_calls_on_grok_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            sid = "614a3991-f6e7-43f3-bd8e-dcbf0eb78c25"
+            path = store / "linuxpc" / "grok" / "-home-u-proj" / f"{sid}.jsonl"
+            path.parent.mkdir(parents=True)
+            lines = [
+                {"role": "user", "content": "plain string prompt about zeppelin"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "thinking through it"},
+                        {"type": "text", "text": "checking zeppelin status"},
+                        {
+                            "type": "tool-call",
+                            "toolCallId": "tc1",
+                            "toolName": "Shell",
+                            "args": {"command": "echo hi"},
+                        },
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "content": [
+                        {
+                            "type": "tool-result",
+                            "toolCallId": "tc1",
+                            "toolName": "Shell",
+                            "result": "hi",
+                            "isError": True,
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": "plain string answer"},
+            ]
+            path.write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+            rel = f"linuxpc/grok/-home-u-proj/{sid}.jsonl"
+            sess = search.Session.parse(rel)
+            assert sess is not None
+            self.assertEqual(sess.harness, "grok")
+            self.assertEqual(sess.session_ids(), [sid])
+
+            env = {**os.environ, "MUSEUM_NO_INDEX": "1"}
+            found = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "museum-search"),
+                    "--store",
+                    str(store),
+                    "find",
+                    "zeppelin",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn(rel, found)
+
+            read_out = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "museum-search"),
+                    "--store",
+                    str(store),
+                    "show",
+                    rel,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn("plain string prompt about zeppelin", read_out)
+            self.assertIn("plain string answer", read_out)
+
+            calls_out = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "museum-search"),
+                    "--store",
+                    str(store),
+                    "calls",
+                    "proj",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            ).stdout
+            self.assertIn("bash", calls_out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,7 @@ import re
 import shlex
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -306,7 +307,7 @@ def harness_sources(env: Mapping[str, str]) -> tuple[Source, ...]:
     return (
         Source("claude", claude / "projects"),
         Source("codex", codex / "sessions"),
-        Source("grok", grok / "sessions"),
+        Source("grok", grok / "agent-host" / "sessions"),
     )
 
 
@@ -508,7 +509,6 @@ CODEX_OUTPUT = ("output", "aggregated_output", "formatted_output", "stdout", "st
 MARKERS = {
     "claude": (b'"api-request', b'"file-history-snapshot"'),
     "codex": tuple(f'"{key}"'.encode() for key in sorted(CODEX_DROP)),
-    "grok": (),
 }
 
 
@@ -569,8 +569,6 @@ def filter_entry(harness: str, entry: object) -> tuple[bool, bool]:
         changed = strip(entry, CODEX_DROP)
         for key in CODEX_OUTPUT:
             capped(entry.get("payload"), key)
-    elif harness == "grok":
-        capped(entry, "content")
     return True, changed
 
 
@@ -623,17 +621,265 @@ def destination(source: Source, src: Path) -> str | None:
         project = codex_project(src)
         return None if project is None else f"codex/{project}/{src.name}"
     if source.harness == "grok":
-        # <encoded-cwd>/<id>/updates.jsonl → grok/<encoded-cwd>/<id>.jsonl
-        try:
-            parts = src.relative_to(source.root).parts
-        except ValueError:
+        # <id>/session.sqlite → grok/<slug(workspacePath)>/<id>.jsonl
+        if src.name != "session.sqlite":
             return None
-        if len(parts) != 3 or parts[2] != "updates.jsonl":
-            return None
-        return f"grok/{parts[0]}/{parts[1]}.jsonl"
+        project = grok_project(src.parent)
+        return f"grok/{project}/{src.parent.name}.jsonl"
     # claude's own folders are already per project; subagents stay beside
     # their session, in <uuid>/subagents/.
     return f"{source.harness}/{src.relative_to(source.root).as_posix()}"
+
+
+def grok_project(session_dir: Path) -> str:
+    """The project folder name for a Grok Build session, from meta.json's
+    workspacePaths[0], matching codex's slug()."""
+    try:
+        meta = json.loads((session_dir / "meta.json").read_text())
+        paths = meta.get("workspacePaths")
+        if isinstance(paths, list) and paths and isinstance(paths[0], str) and paths[0]:
+            return slug(paths[0])
+    except (OSError, ValueError, TypeError):
+        pass
+    return "-unknown"
+
+
+def _read_varint(blob: bytes, i: int) -> tuple[int, int] | None:
+    """Decode an unsigned protobuf varint starting at `i`, returning (value, next_i)."""
+    val = 0
+    shift = 0
+    n = len(blob)
+    while i < n and shift <= 63:
+        b = blob[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, i
+        shift += 7
+    return None
+
+
+def grok_root_hashes(blob: bytes) -> list[str]:
+    """Ordered 32-byte SHA-256 message blob hashes from a Grok Build root
+    protobuf (repeated field 1, wire type 2)."""
+    hashes: list[str] = []
+    i = 0
+    n = len(blob)
+    while i < n:
+        parsed = _read_varint(blob, i)
+        if parsed is None:
+            break
+        tag, i = parsed
+        field_num, wire = tag >> 3, tag & 7
+        if wire == 2:
+            len_parsed = _read_varint(blob, i)
+            if len_parsed is None:
+                break
+            length, i = len_parsed
+            if i + length > n:
+                break
+            val = blob[i : i + length]
+            i += length
+            if field_num == 1 and len(val) == 32:
+                hashes.append(val.hex())
+        elif wire == 0:
+            val_parsed = _read_varint(blob, i)
+            if val_parsed is None:
+                break
+            _, i = val_parsed
+        elif wire == 1:
+            if i + 8 > n:
+                break
+            i += 8
+        elif wire == 5:
+            if i + 4 > n:
+                break
+            i += 4
+        else:
+            break
+    return hashes
+
+
+def filter_grok_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Filter one Grok Build message blob for backup: drop system prompts,
+    opaque signatures/providerOptions, and duplicate experimental_content; cap
+    tool results at CAP."""
+    role = entry.get("role")
+    if role == "system" or role not in ("user", "assistant", "tool"):
+        return None
+    out: dict[str, Any] = {"role": role}
+    if isinstance(entry.get("id"), str):
+        out["id"] = entry["id"]
+    content = entry.get("content")
+    if isinstance(content, str):
+        out["content"] = cap(content)
+        return out
+    if not isinstance(content, list):
+        return None
+    blocks: list[Any] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "reasoning":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                blocks.append({"type": "reasoning", "text": text})
+        elif btype == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                blocks.append({"type": "text", "text": text})
+        elif btype == "tool-call":
+            blocks.append(
+                {
+                    "type": "tool-call",
+                    "toolCallId": block.get("toolCallId"),
+                    "toolName": block.get("toolName"),
+                    "args": block.get("args"),
+                }
+            )
+        elif btype == "tool-result":
+            tr: dict[str, Any] = {
+                "type": "tool-result",
+                "toolCallId": block.get("toolCallId"),
+                "toolName": block.get("toolName"),
+                "result": cap(block.get("result")),
+            }
+            if "isError" in block:
+                tr["isError"] = bool(block["isError"])
+            blocks.append(tr)
+        else:
+            cleaned = {k: v for k, v in block.items() if k not in ("providerOptions", "signature")}
+            blocks.append(cleaned)
+    if not blocks:
+        return None
+    out["content"] = blocks
+    return out
+
+
+def _sqlite_fingerprint(src: Path) -> list[int]:
+    """[mtime_ns, size, wal_mtime_ns, wal_size] so WAL-mode writes are detected."""
+    st = src.stat()
+    wal = Path(f"{src}-wal")
+    try:
+        wst = wal.stat()
+        return [st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size]
+    except OSError:
+        return [st.st_mtime_ns, st.st_size, 0, 0]
+
+
+def extend_grok(src: Path, out: Path, cur: Cursor) -> Cursor:
+    """Append newly added message blobs from a Grok Build session.sqlite to its
+    staged JSONL copy. Append-only so rsync --append-verify stays valid even
+    across session compactions."""
+    fp = _sqlite_fingerprint(src)
+    written = int(cur.get("out", 0))
+    seen_list: list[str] = list(cur.get("seen", ()))
+    prev_hashes: list[str] = list(cur.get("prev_hashes", ()))
+    have = out.stat().st_size if out.exists() else 0
+    if have < written:
+        seen_list = []
+        prev_hashes = []
+        written = 0
+    if cur.get("fp") == fp and have == written > 0:
+        return cur
+    con = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+    try:
+        con.execute("PRAGMA busy_timeout = 10000")
+        row = con.execute(
+            "SELECT value FROM ItemTable WHERE key='agentHost:sessionManifest'"
+        ).fetchone()
+        root_hex: str | None = None
+        if row and row[0]:
+            try:
+                manifest = json.loads(row[0])
+                if isinstance(manifest, dict) and isinstance(
+                    manifest.get("latestRootBlobIdHex"), str
+                ):
+                    root_hex = manifest["latestRootBlobIdHex"]
+            except (ValueError, TypeError):
+                pass
+        if not root_hex:
+            try:
+                meta = json.loads((src.parent / "meta.json").read_text())
+                if isinstance(meta.get("latestRootBlobIdHex"), str):
+                    root_hex = meta["latestRootBlobIdHex"]
+            except (OSError, ValueError, TypeError):
+                pass
+        if not root_hex:
+            return {
+                **cur,
+                "fp": fp,
+                "out": written,
+                "seen": seen_list,
+                "prev_hashes": prev_hashes,
+            }
+        if cur.get("root") == root_hex and have == written and seen_list:
+            return {**cur, "fp": fp}
+        root_row = con.execute(
+            "SELECT value FROM cursorDiskKV WHERE key=?", (f"agentKv:blob:{root_hex}",)
+        ).fetchone()
+        if not root_row or not isinstance(root_row[0], (bytes, bytearray)):
+            return {
+                **cur,
+                "fp": fp,
+                "root": root_hex,
+                "out": written,
+                "seen": seen_list,
+                "prev_hashes": prev_hashes,
+            }
+        hashes = grok_root_hashes(bytes(root_row[0]))
+        if prev_hashes and hashes[: len(prev_hashes)] == prev_hashes:
+            # Normal append: preserve repeated content-addressed messages.
+            pending = hashes[len(prev_hashes) :]
+        else:
+            # First run or post-compaction: append only hashes not yet written.
+            seen_set = set(seen_list)
+            pending = [h for h in hashes if h not in seen_set]
+        if not pending:
+            return {
+                **cur,
+                "fp": fp,
+                "root": root_hex,
+                "out": written,
+                "seen": seen_list,
+                "prev_hashes": hashes,
+            }
+        lines: list[bytes] = []
+        for h in pending:
+            blob_row = con.execute(
+                "SELECT value FROM cursorDiskKV WHERE key=?", (f"agentKv:blob:{h}",)
+            ).fetchone()
+            seen_list.append(h)
+            if not blob_row or not blob_row[0]:
+                continue
+            try:
+                entry = json.loads(blob_row[0])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            cleaned = filter_grok_entry(entry)
+            if cleaned is not None:
+                lines.append((json.dumps(cleaned, ensure_ascii=False) + "\n").encode())
+    finally:
+        con.close()
+    if lines or have > written:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("r+b" if out.exists() and written else "wb") as fo:
+            fo.truncate(written)
+            fo.seek(written)
+            for line in lines:
+                fo.write(line)
+                written += len(line)
+    return {
+        **cur,
+        "fp": fp,
+        "root": root_hex,
+        "out": written,
+        "seen": seen_list,
+        "prev_hashes": hashes,
+    }
 
 
 Cursor = dict[str, Any]  # pos: source bytes read, out: bytes written, dest
@@ -677,6 +923,29 @@ def stage(state: Path, sources: tuple[Source, ...], hooks: Path) -> None:
         cursors = {}
     for source in sources:
         if not source.root.is_dir():
+            continue
+        if source.harness == "grok":
+            for src in sorted(source.root.glob("*/session.sqlite")):
+                key = str(src)
+                cur = cursors.get(key)
+                try:
+                    if cur is None:
+                        dest = destination(source, src)
+                        if dest is None:
+                            continue
+                        cur = {"out": 0, "dest": dest, "seen": [], "prev_hashes": []}
+                    elif str(cur.get("dest", "")).startswith("grok/-unknown/"):
+                        resolved = destination(source, src)
+                        if resolved and resolved != cur["dest"]:
+                            old_out = root / str(cur["dest"])
+                            new_out = root / resolved
+                            if old_out.exists():
+                                new_out.parent.mkdir(parents=True, exist_ok=True)
+                                old_out.replace(new_out)
+                            cur = {**cur, "dest": resolved}
+                    cursors[key] = extend_grok(src, root / str(cur["dest"]), cur)
+                except Exception as e:  # noqa: BLE001 (one bad file must not stop the rest)
+                    print(f"museum: skipped {src}: {type(e).__name__}: {e}", file=sys.stderr)
             continue
         for src in sorted(source.root.rglob("*.jsonl")):
             key = str(src)
@@ -1577,7 +1846,7 @@ def changed_since(roots: list[Path], since: float) -> Iterator[float]:
     for root in roots:
         for folder, _, names in os.walk(root):
             for name in names:
-                if not name.endswith((".jsonl", ".json")):
+                if not name.endswith((".jsonl", ".json", ".sqlite", ".sqlite-wal", ".sqlite-shm")):
                     continue
                 try:
                     mtime = (Path(folder) / name).stat().st_mtime

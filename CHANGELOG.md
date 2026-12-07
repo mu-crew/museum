@@ -3,6 +3,20 @@
 All notable changes to museum. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0 a minor release may change on-disk state or setup.
 
+## [0.7.1] — 2026-12-07
+
+### Fixed
+
+- **Grok Build session extraction.** Grok Build stores session transcripts in
+  `$GROK_HOME/agent-host/sessions/<id>/session.sqlite` (Merkle blob DAG with
+  `meta.json` metadata) rather than `$GROK_HOME/sessions/.../updates.jsonl`.
+  `museum-sync` now reads `session.sqlite` + `meta.json`, extracts ordered
+  user/assistant/tool messages append-only into `grok/<project>/<id>.jsonl`
+  (dropping system prompts, opaque signatures, and duplicate
+  `experimental_content`; capping tool results at 64 KiB), and watches
+  `.sqlite` files in `museum tick`. `museum-search` now discovers and
+  normalises `grok/` transcripts.
+
 ## [0.7.0] — 2026-12-07
 
 ### Changed
