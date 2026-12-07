@@ -592,7 +592,7 @@ class Hook(Harness):
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@localhost"]
         for args in (["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "x"]):
             subprocess.run([*git, *args], check=True, capture_output=True, env=self.env())
-        self.anchors = self.home / ".local/state/mu-next/anchors"
+        self.anchors = self.home / ".local/state/mu/anchors"
 
     def start(self, harness: str = "claude", **env: str) -> subprocess.CompletedProcess[str]:
         payload = {

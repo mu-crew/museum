@@ -824,7 +824,7 @@ def find_anchor(harness: str) -> dict[str, Any] | None:
     reaching it, through a shell to an outer agent of any harness. Either way
     the session is nested and has no mu identity of its own. None when there
     is no anchor, and the environment is the fallback."""
-    anchors = Path.home() / ".local/state/mu-next/anchors"
+    anchors = Path.home() / ".local/state/mu/anchors"
     if not anchors.is_dir():
         return None
     procs = process_table()

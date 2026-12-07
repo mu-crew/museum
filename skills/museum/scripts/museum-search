@@ -84,7 +84,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1262,7 +1262,9 @@ def machines() -> int:
     latest = max((release(v) for _, v, _, _ in rows if v), default=())
 
     def day(t: float) -> str:
-        return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"
+        return (
+            datetime.fromtimestamp(t, tz=UTC).astimezone().strftime("%Y-%m-%d %H:%M") if t else "-"
+        )
 
     table: list[list[object]] = []
     for host, version, doc, when in rows:
