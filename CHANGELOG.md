@@ -3,6 +3,21 @@
 All notable changes to museum. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0 a minor release may change on-disk state or setup.
 
+## [0.7.0] — 2026-12-07
+
+### Changed
+
+- **Grok Build replaces cursor-agent.** `museum-sync` stages
+  `$GROK_HOME/sessions/<encoded-cwd>/<id>/updates.jsonl` into
+  `grok/<encoded-cwd>/<id>.jsonl`, installs a grouped `SessionStart` hook
+  in `$GROK_HOME/hooks/hooks.json`, and links the museum skill into
+  `$GROK_HOME/skills/museum`. Historical `cursor-agent` archives remain
+  searchable in `museum-search`.
+- **Unified `mu` anchor path.** `museum hook` now reads
+  `~/.local/state/mu/anchors` (following `mu` 7.1.0).
+- **Nix flake & CI.** Added `flake.nix` for Nix installs and consolidated CI
+  onto Nix.
+
 ## [0.6.1] — 2026-11-16
 
 ### Fixed
