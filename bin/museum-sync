@@ -1605,6 +1605,18 @@ def npm_install() -> bool:
     return ROOT.parts[-3:-1] == ("node_modules", "@mu-crew")
 
 
+def other_on_path(mine: Path, want: Path) -> bool:
+    """Another `museum` on PATH (not `mine`'s folder) that resolves to `want`:
+    a Nix profile's, say, which ~/.local/bin/museum would only shadow."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or Path(d).expanduser() == mine.parent:
+            continue
+        cand = Path(d) / "museum"
+        if os.access(cand, os.X_OK) and cand.resolve() == want.resolve():
+            return True
+    return False
+
+
 def install_path() -> None:
     """`museum` on PATH for tmux, harness hooks and you. npm's bin link
     provides it for a global install; a checkout gets ~/.local/bin/museum.
@@ -1613,11 +1625,15 @@ def install_path() -> None:
     or is pointed here, so it cannot shadow this one."""
     mine = Path.home() / ".local/bin/museum"
     want = ROOT / "bin" / "museum"
-    stale = mine.is_symlink() and mine.resolve() != want.resolve()
+    other = other_on_path(mine, want)
+    stale = mine.is_symlink() and (other or mine.resolve() != want.resolve())
     if stale and (is_museum(mine.resolve().parent.parent) or not mine.exists()):
         mine.unlink()
-        print(f"removed {mine}: an older install's link")
-    if not npm_install():
+        print(
+            f"removed {mine}: "
+            + ("shadows another museum on PATH" if other else "an older install's link")
+        )
+    if not npm_install() and not other:
         link(mine, want, "museum")
     problem = path_problem()
     if problem:
@@ -1768,6 +1784,8 @@ def init(argv: list[str]) -> int:
     hooks.add_argument(
         "--no-hooks", action="store_true", help="leave every harness's hook config alone"
     )
+    p.add_argument("--no-sync", action="store_true", help="skip the first sync")
+    p.add_argument("--no-timer", action="store_true", help="do not install the timer")
     ns = p.parse_args(argv)
     line_buffered()
     only = None
@@ -1794,11 +1812,15 @@ def init(argv: list[str]) -> int:
     check_pi()
     # The first sync runs before the timer exists: the timer's first tick would
     # take the lock, and this sync would then exit 0 without its error.
-    print("running first sync...")
-    code = main(["--now"])
-    print("ok" if code == 0 else "museum: first sync failed; see above and state.json")
-    if timer_install() != 0:
+    code = 0
+    if not ns.no_sync:
+        print("running first sync...")
+        code = main(["--now"])
+        print("ok" if code == 0 else "museum: first sync failed; see above and state.json")
+    if not ns.no_timer and timer_install() != 0:
         print("museum: could not install the timer", file=sys.stderr)
+        if ns.no_sync:
+            code = 1
     return code
 
 

@@ -466,6 +466,62 @@ class Init(unittest.TestCase):
     def config(self) -> Path:
         return self.home / ".config/museum/config.toml"
 
+    def test_no_sync_skips_the_first_sync(self) -> None:
+        r = self.init(str(self.store), "box", "--no-sync", "--no-timer")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("running first sync", r.stdout)
+        self.assertTrue(self.config().exists())
+        self.assertFalse((self.store / "box" / ".museum").exists())
+
+    def test_no_sync_fails_when_the_timer_does(self) -> None:
+        with (
+            mock.patch.object(sync, "timer_install", return_value=1),
+            mock.patch.object(sync, "main") as main,
+            mock.patch.dict(os.environ, self.env),
+            mock.patch.object(sync, "HOME", self.home),
+        ):
+            self.assertEqual(sync.init([str(self.store), "box", "--no-sync", "--no-hooks"]), 1)
+            main.assert_not_called()
+
+    def test_no_timer_skips_the_timer(self) -> None:
+        with (
+            mock.patch.object(sync, "timer_install", return_value=1) as timer,
+            mock.patch.dict(os.environ, self.env),
+            mock.patch.object(sync, "HOME", self.home),
+        ):
+            self.assertEqual(
+                sync.init([str(self.store), "box", "--no-sync", "--no-timer", "--no-hooks"]), 0
+            )
+            timer.assert_not_called()
+
+    def test_install_path_drops_a_link_shadowing_another_museum_on_path(self) -> None:
+        nix = self.dir / "sw/bin"
+        nix.mkdir(parents=True)
+        (nix / "museum").symlink_to(ROOT / "bin/museum")
+        old = self.dir / "old"
+        (old / "bin").mkdir(parents=True)
+        (old / "package.json").write_text('{"name": "museum"}')
+        (old / "bin/museum").write_text("")
+        mine = self.home / ".local/bin/museum"
+        mine.parent.mkdir(parents=True)
+        mine.symlink_to(old / "bin/museum")
+        path = f"{mine.parent}:{nix}:/usr/bin:/bin"
+        with (
+            mock.patch.dict(os.environ, {"PATH": path}),
+            mock.patch.object(sync.Path, "home", return_value=self.home),
+        ):
+            sync.install_path()
+        self.assertFalse(mine.is_symlink())
+
+    def test_install_path_links_when_nothing_else_provides_museum(self) -> None:
+        mine = self.home / ".local/bin/museum"
+        with (
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+            mock.patch.object(sync.Path, "home", return_value=self.home),
+        ):
+            sync.install_path()
+        self.assertEqual(mine.resolve(), (ROOT / "bin/museum").resolve())
+
     def test_first_run_writes_the_config_and_syncs(self) -> None:
         r = self.init(str(self.store), "box")
         self.assertEqual(r.returncode, 0, r.stderr)

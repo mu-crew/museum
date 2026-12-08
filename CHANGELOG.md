@@ -3,6 +3,17 @@
 All notable changes to museum. Versions follow [Semantic Versioning](https://semver.org/);
 before 1.0.0 a minor release may change on-disk state or setup.
 
+## [Unreleased]
+
+### Added
+
+- `museum init --no-sync` and `--no-timer`, for re-running init after a Nix upgrade.
+- Nix package exposes `share/pi/museum` (the `pi` extension).
+
+### Fixed
+
+- `museum init` no longer leaves `~/.local/bin/museum` shadowing another `museum` on PATH that is this install (e.g. Nix).
+
 ## [0.7.1] — 2026-12-07
 
 ### Fixed

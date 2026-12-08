@@ -24,6 +24,7 @@
               ./bin/museum
               ./bin/museum-sync
               ./skills
+              ./pi
               ./package.json
               ./README.md
               ./LICENSE
@@ -34,9 +35,11 @@
 
           installPhase = ''
             runHook preInstall
-            mkdir -p $out/bin $out/skills
+            mkdir -p $out/bin $out/skills $out/pi $out/share/pi
             install -m 755 bin/museum bin/museum-sync $out/bin/
             cp -r skills/museum $out/skills/
+            install -m 644 pi/museum.ts $out/pi/
+            ln -s ../.. $out/share/pi/museum
             install -m 644 package.json README.md LICENSE $out/
             runHook postInstall
           '';
