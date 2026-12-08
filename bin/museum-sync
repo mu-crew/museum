@@ -1609,15 +1609,20 @@ def other_on_path(mine: Path, want: Path) -> bool:
     """Another `museum` on PATH (not `mine`'s folder) that resolves to `want`:
     a Nix profile's, say, which ~/.local/bin/museum would only shadow."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d or Path(d).expanduser().resolve() == mine.parent.resolve():
+        if not d:
             continue
-        cand = Path(d) / "museum"
-        if (
-            os.access(cand, os.X_OK)
-            and cand.resolve() == want.resolve()
-            and not depends_on(cand, mine)
-        ):
-            return True
+        try:
+            if Path(d).expanduser().resolve() == mine.parent.resolve():
+                continue
+            cand = Path(d) / "museum"
+            if (
+                os.access(cand, os.X_OK)
+                and cand.resolve() == want.resolve()
+                and not depends_on(cand, mine)
+            ):
+                return True
+        except (OSError, RuntimeError):  # symlink loop, unreadable entry
+            continue
     return False
 
 
