@@ -543,6 +543,20 @@ class Init(unittest.TestCase):
         self.assertTrue(mine.is_symlink())
         self.assertTrue(dep.exists())
 
+    def test_install_path_skips_a_symlink_loop_path_directory(self) -> None:
+        mine = self.home / ".local/bin/museum"
+        mine.parent.mkdir(parents=True)
+        mine.symlink_to(ROOT / "bin/museum")
+        loop = self.home / "loop"
+        loop.symlink_to("loop")
+        path = f"{loop}:{mine.parent}:/usr/bin:/bin"
+        with (
+            mock.patch.dict(os.environ, {"PATH": path}),
+            mock.patch.object(sync.Path, "home", return_value=self.home),
+        ):
+            sync.install_path()
+        self.assertTrue(mine.is_symlink())
+
     def test_install_path_links_when_nothing_else_provides_museum(self) -> None:
         mine = self.home / ".local/bin/museum"
         with (
