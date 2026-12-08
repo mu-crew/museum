@@ -513,6 +513,20 @@ class Init(unittest.TestCase):
             sync.install_path()
         self.assertFalse(mine.is_symlink())
 
+    def test_install_path_keeps_link_when_path_has_an_alias_of_its_folder(self) -> None:
+        mine = self.home / ".local/bin/museum"
+        mine.parent.mkdir(parents=True)
+        mine.symlink_to(ROOT / "bin/museum")
+        alias = self.home / "tools"
+        alias.symlink_to(mine.parent)
+        path = f"{mine.parent}:{alias}:{self.home}/.local/../.local/bin:/usr/bin:/bin"
+        with (
+            mock.patch.dict(os.environ, {"PATH": path}),
+            mock.patch.object(sync.Path, "home", return_value=self.home),
+        ):
+            sync.install_path()
+        self.assertTrue(mine.is_symlink())
+
     def test_install_path_links_when_nothing_else_provides_museum(self) -> None:
         mine = self.home / ".local/bin/museum"
         with (
