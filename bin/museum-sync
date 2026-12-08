@@ -1612,8 +1612,24 @@ def other_on_path(mine: Path, want: Path) -> bool:
         if not d or Path(d).expanduser().resolve() == mine.parent.resolve():
             continue
         cand = Path(d) / "museum"
-        if os.access(cand, os.X_OK) and cand.resolve() == want.resolve():
+        if (
+            os.access(cand, os.X_OK)
+            and cand.resolve() == want.resolve()
+            and not depends_on(cand, mine)
+        ):
             return True
+    return False
+
+
+def depends_on(p: Path, mine: Path) -> bool:
+    """Whether `p`'s symlink chain passes through `mine`."""
+    target = mine.parent.resolve() / mine.name
+    for _ in range(40):
+        if p.parent.resolve() / p.name == target:
+            return True
+        if not p.is_symlink():
+            return False
+        p = p.parent / p.readlink()
     return False
 
 

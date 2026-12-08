@@ -527,6 +527,22 @@ class Init(unittest.TestCase):
             sync.install_path()
         self.assertTrue(mine.is_symlink())
 
+    def test_install_path_keeps_link_that_another_path_entry_links_through(self) -> None:
+        mine = self.home / ".local/bin/museum"
+        mine.parent.mkdir(parents=True)
+        mine.symlink_to(ROOT / "bin/museum")
+        dep = self.home / "bin/museum"
+        dep.parent.mkdir()
+        dep.symlink_to(mine)
+        path = f"{mine.parent}:{dep.parent}:/usr/bin:/bin"
+        with (
+            mock.patch.dict(os.environ, {"PATH": path}),
+            mock.patch.object(sync.Path, "home", return_value=self.home),
+        ):
+            sync.install_path()
+        self.assertTrue(mine.is_symlink())
+        self.assertTrue(dep.exists())
+
     def test_install_path_links_when_nothing_else_provides_museum(self) -> None:
         mine = self.home / ".local/bin/museum"
         with (
