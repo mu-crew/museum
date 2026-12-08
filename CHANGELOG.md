@@ -5,6 +5,8 @@ before 1.0.0 a minor release may change on-disk state or setup.
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-08
+
 ### Added
 
 - `museum init --no-sync` and `--no-timer`, for re-running init after a Nix upgrade.
@@ -12,7 +14,7 @@ before 1.0.0 a minor release may change on-disk state or setup.
 
 ### Fixed
 
-- `museum init` no longer leaves `~/.local/bin/museum` shadowing another `museum` on PATH that is this install (e.g. Nix).
+- `museum init` no longer leaves `~/.local/bin/museum` shadowing another `museum` on PATH that is this install (e.g. Nix), while preserving local links when aliased or linked through.
 
 ## [0.7.1] — 2026-12-07
 
