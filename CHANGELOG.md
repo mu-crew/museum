@@ -5,6 +5,24 @@ before 1.0.0 a minor release may change on-disk state or setup.
 
 ## [Unreleased]
 
+### Added
+
+- **Muse Code session sync and search.** `museum-sync` now stages filtered
+  copies of Muse Code's `~/.local/share/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`
+  (`$MUSE_DATA_DIR/sessions` or `$XDG_DATA_HOME/muse/sessions`) into
+  `muse/<project>/<id>.jsonl` (keeping session metadata, user intents,
+  assistant messages/tool calls/results, reasoning summaries, and
+  `model_completed` events; dropping 65 KB system instructions, encrypted
+  reasoning, hook/task noise, and MCP catalogs; capping tool outputs at 64 KB),
+  and `museum-search` discovers and normalises `muse/` sessions across `find`,
+  `show`, `stats`, and `calls`.
+
+### Changed
+
+- Slimmed down `README.md` and updated `README.md`, `skills/museum/SKILL.md`,
+  `docs/reference.md`, and `docs/design.md` for Grok Build, Muse Code, and
+  `0.7.x` flags/Nix details.
+
 ## [0.7.2] — 2026-12-08
 
 ### Added

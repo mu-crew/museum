@@ -244,10 +244,6 @@ class Formats(unittest.TestCase):
                 },
             ],
         )
-        # muse's format is not known yet: it stays out of every command.
-        write_session(
-            self.dir, "pc/muse/-home-u-same/m1.jsonl", [{"role": "user", "text": "lockfile"}]
-        )
 
     def run_search(self, *args: str) -> str:
         env = dict(os.environ, PI_SESSION_ID="")
@@ -428,6 +424,7 @@ class Units(unittest.TestCase):
             "h/claude/-p/s.jsonl": ("claude", "-p"),
             "h/claude/-p/s/subagents/agent-1.jsonl": ("claude", "-p"),
             "h/codex/-p/rollout-x.jsonl": ("codex", "-p"),
+            "h/muse/-p/m.jsonl": ("muse", "-p"),
         }
         for path, (harness, folder) in cases.items():
             with self.subTest(path=path):
@@ -437,7 +434,7 @@ class Units(unittest.TestCase):
                 self.assertEqual((s.harness, s.folder), (harness, folder))
         for path in (
             "a.jsonl",
-            "h/muse/-p/m.jsonl",
+            "h/muse/meta/m.jsonl",
             "h/claude/meta/s.jsonl",
             "h/claude/s.jsonl",
             "h/codex/-p/x/y.jsonl",
@@ -670,6 +667,249 @@ class CursorAgent(unittest.TestCase):
         self.assertIn("first: Find the quokka decision", out)
         rows = json.loads(self.run_search("calls", "--tool", "bash", "--json"))
         self.assertEqual([(r["agent"], r["command"]) for r in rows], [("cursor-1", "rg quokka")])
+
+
+class MuseFormatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.sid = "01a27fe5-84cd-7000-bbc4-c5d443686e3e"
+        self.path = f"pc/muse/-home-u-proj/{self.sid}.jsonl"
+        t0 = 1_797_442_078_000_000
+        write_session(
+            self.dir,
+            self.path,
+            [
+                {
+                    "recorded_at": t0,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "session_start_intake_v4",
+                        "payload": {
+                            "session_metadata": {
+                                "workspace_root": "/home/u/proj",
+                                "model_id": "muse-next",
+                            }
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 1_000_000,
+                    "payload_type": "runtime.user_intent.accepted",
+                    "payload": {
+                        "intent_id": "u1",
+                        "refill_blocks": [{"kind": "text", "text": "Find the narwhal decision"}],
+                    },
+                },
+                {
+                    "recorded_at": t0 + 3_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "reasoning_summary_committed",
+                            "message_id": "m1",
+                            "response_id": "resp_1",
+                            "text": "Checking files for narwhal.",
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 4_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "assistant_message_committed",
+                            "message_id": "m2",
+                            "response_id": "resp_1",
+                            "text": "Looking for narwhal.",
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 5_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "assistant_tool_calls_committed",
+                            "message_id": "m3",
+                            "response_id": "resp_1",
+                            "tool_calls": [
+                                {
+                                    "call_id": "call_1",
+                                    "name": "bash",
+                                    "args": '{"command": "rg narwhal"}',
+                                }
+                            ],
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 6_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {"kind": "model_completed", "model": "muse-next"},
+                    },
+                },
+                {
+                    "recorded_at": t0 + 9_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "tool_result_batch_committed",
+                            "results": [{"tool_call_id": "call_1", "text": "hit: narwhal"}],
+                        },
+                    },
+                },
+            ],
+        )
+        meta_path = self.dir / "pc" / "muse" / "meta" / f"{self.sid}.json"
+        meta_path.parent.mkdir(parents=True)
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "harness": "muse",
+                    "session_id": self.sid,
+                    "project": "proj",
+                    "agent": "muse-1",
+                    "workstream": "proj-ws",
+                }
+            )
+            + "\n"
+        )
+
+    def run_search(self, *args: str) -> str:
+        r = subprocess.run(
+            [sys.executable, str(SCRIPTS / "museum-search"), "--store", str(self.dir), *args],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, PI_SESSION_ID=""),
+            check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_muse_find_show_stats_and_calls(self) -> None:
+        out = self.run_search("find", "narwhal")
+        self.assertIn(self.path, out)
+        self.assertIn("pc  muse", out)
+        self.assertIn("first: Find the narwhal decision", out)
+        shown = self.run_search("show", self.path)
+        self.assertIn("Find the narwhal decision", shown)
+        self.assertIn("Looking for narwhal.", shown)
+        stats = json.loads(self.run_search("stats", "--json"))["roles"]["muse"]
+        # 1 user + 1 merged assistant (thinking + text + toolCall share resp_1)
+        self.assertEqual((stats["sessions"], stats["messages"], stats["calls"]), (1, 2, 1))
+        rows = json.loads(self.run_search("calls", "--tool", "bash", "--json"))
+        self.assertEqual([(r["agent"], r["command"]) for r in rows], [("muse-1", "rg narwhal")])
+
+    def test_muse_regressions_timestamps_dedup_first_and_model_order(self) -> None:
+        # f2: out-of-range or millisecond recorded_at returns None without crashing.
+        self.assertIsNone(search.stamp({"recorded_at": 10**25}))
+        self.assertIsNone(search.stamp({"recorded_at": 2**63}))
+        self.assertIsNone(search.stamp({"recorded_at": 1_797_442_078_000}))
+
+        # f1: aware UTC timestamp preserves microseconds and never shifts under non-UTC TZ.
+        rec = {
+            "recorded_at": 1_797_442_078_123_456,
+            "payload_type": "runtime.session.metadata",
+            "payload": {"record": {"workspace_root": "/w"}},
+        }
+        ts = search.muse_entries(rec)[0]["timestamp"]
+        self.assertTrue(ts.endswith("Z"))
+        self.assertIn(".123456Z", ts)
+        parsed = search.stamp({"timestamp": ts})
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertIsNotNone(parsed.tzinfo)
+
+        # f3 + f5: non-matching first prompt still populates `first:`, and reasoning +
+        # commentary sharing response_id count as 1 turn and 0 tool entries.
+        sid2 = "01a27fe5-84cd-7000-bbc4-c5d443686e99"
+        path2 = f"pc/muse/-home-u-proj/{sid2}.jsonl"
+        t0 = 1_797_442_100_000_000
+        write_session(
+            self.dir,
+            path2,
+            [
+                {
+                    "recorded_at": t0,
+                    "payload_type": "runtime.user_intent.accepted",
+                    "payload": {
+                        "intent_id": "u1",
+                        "refill_blocks": [{"kind": "text", "text": "Please inspect the zoo"}],
+                    },
+                },
+                {
+                    "recorded_at": t0 + 1_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "reasoning_summary_committed",
+                            "message_id": "m1",
+                            "response_id": "resp_x",
+                            "text": "Thinking about capybara.",
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 2_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "assistant_message_committed",
+                            "message_id": "m2",
+                            "response_id": "resp_x",
+                            "text": "Found capybara.",
+                        },
+                    },
+                },
+                {
+                    "recorded_at": t0 + 3_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {"kind": "model_completed", "model": "pluto_preview_int"},
+                    },
+                },
+                {
+                    "recorded_at": t0 + 4_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "assistant_tool_calls_committed",
+                            "message_id": "m3",
+                            "response_id": "resp_y",
+                            "tool_calls": [
+                                {"call_id": "c1", "name": "bash", "args": '{"command":"ls"}'}
+                            ],
+                        },
+                    },
+                },
+            ],
+        )
+        out = self.run_search("find", "capybara")
+        self.assertIn("first: Please inspect the zoo", out)
+        self.assertIn("(1 turns, 0 tool entries)", out)
+
+        # f7: model_completed before assistant_tool_calls_committed still attributes model.
+        merged = search.muse_stream(search.entries(self.dir / path2))
+        assistants = [
+            e["message"]
+            for e in merged
+            if e.get("type") == "message" and e["message"]["role"] == "assistant"
+        ]
+        self.assertEqual(
+            [a.get("model") for a in assistants], ["pluto_preview_int", "pluto_preview_int"]
+        )
 
 
 if __name__ == "__main__":

@@ -48,10 +48,11 @@ class Sandbox(unittest.TestCase):
             "MUSEUM_STATE_DIR": str(self.state),
             "PI_SESSIONS_DIR": str(self.src),
             # Never the real ones: these tests must not stage this machine's
-            # claude, codex or cursor-agent sessions.
+            # claude, codex, grok, or muse sessions.
             "CLAUDE_CONFIG_DIR": str(self.dir / "claude"),
             "CODEX_HOME": str(self.dir / "codex"),
             "GROK_HOME": str(self.dir / "grok"),
+            "MUSE_DATA_DIR": str(self.dir / "muse"),
             **extra,
         }
 
@@ -440,7 +441,16 @@ class Init(unittest.TestCase):
         self.env = {
             k: v
             for k, v in os.environ.items()
-            if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "CURSOR_HOME", "MUSEUM_CONFIG")
+            if k
+            not in (
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+                "CURSOR_HOME",
+                "GROK_HOME",
+                "MUSE_DATA_DIR",
+                "XDG_DATA_HOME",
+                "MUSEUM_CONFIG",
+            )
         }
         self.env |= {
             "HOME": str(self.home),
@@ -920,6 +930,115 @@ class Units(unittest.TestCase):
             Path(d, "config").write_text("STORE=/srv/museum\nNAME=pc\n")
             sync.convert_legacy(local)
             self.assertEqual(sync.load_config(local), sync.Config("pc", None, "/srv/museum", False))
+
+    def test_muse_staging_filters_bloat_and_caps_tool_results(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            sessions = root / "muse" / "sessions"
+            sid = "01a27fe5-84cd-7000-bbc4-c5d443686e3e"
+            src = sessions / "2026" / "12" / "16" / sid / "session.jsonl"
+            src.parent.mkdir(parents=True)
+            # Hidden view dir should be ignored.
+            hidden = sessions / ".msp-view-g17" / sid / "session.jsonl"
+            hidden.parent.mkdir(parents=True)
+            hidden.write_text('{"payload_type":"runtime.session.metadata"}\n')
+            big = "x" * (sync.CAP + 500)
+            lines = [
+                {
+                    "recorded_at": 1_797_442_078_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "session_start_intake_v4",
+                        "payload": {
+                            "session_metadata": {
+                                "workspace_root": "/home/u/proj",
+                                "activation": {"digest": "bulk"},
+                            }
+                        },
+                    },
+                },
+                {
+                    "recorded_at": 1_797_442_079_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "model_request_configured",
+                            "base_instructions": "y" * 20000,
+                        },
+                    },
+                },
+                {
+                    "recorded_at": 1_797_442_080_000_000,
+                    "payload_type": "runtime.user_intent.accepted",
+                    "payload": {
+                        "intent_id": "u1",
+                        "refill_blocks": [{"kind": "text", "text": "hello muse"}],
+                    },
+                },
+                {
+                    "recorded_at": 1_797_442_081_000_000,
+                    "payload_type": "runtime.session",
+                    "payload": {
+                        "kind": "run",
+                        "event": {
+                            "kind": "tool_result_batch_committed",
+                            "results": [{"tool_call_id": "c1", "text": big}],
+                        },
+                    },
+                },
+            ]
+            src.write_text("\n".join(json.dumps(r) for r in lines) + "\n")
+            state, hooks = root / "state", root / "hooks"
+            hooks.mkdir()
+            sync.stage(state, (sync.Source("muse", sessions),), hooks)
+            staged = state / sync.STAGE / "muse" / "-home-u-proj" / f"{sid}.jsonl"
+            self.assertTrue(staged.is_file())
+            kept = [json.loads(line) for line in staged.read_text().splitlines()]
+            self.assertEqual(len(kept), 3)
+            self.assertNotIn("activation", kept[0]["payload"]["payload"]["session_metadata"])
+            res_text = kept[2]["payload"]["event"]["results"][0]["text"]
+            self.assertIn("[museum: cut at", res_text)
+            self.assertEqual(len(list((state / sync.STAGE / "muse").rglob("*.jsonl"))), 1)
+
+            # Late-arriving workspace_root re-resolves muse/-unknown/ on next sync.
+            sid2 = "01a27fe5-84cd-7000-bbc4-c5d443686e3f"
+            src2 = sessions / "2026" / "12" / "16" / sid2 / "session.jsonl"
+            src2.parent.mkdir(parents=True)
+            src2.write_text(
+                json.dumps(
+                    {
+                        "recorded_at": 1_797_442_080_000_000,
+                        "payload_type": "runtime.user_intent.accepted",
+                        "payload": {
+                            "intent_id": "u1",
+                            "refill_blocks": [{"kind": "text", "text": "hi"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+            sync.stage(state, (sync.Source("muse", sessions),), hooks)
+            self.assertTrue((state / sync.STAGE / "muse" / "-unknown" / f"{sid2}.jsonl").is_file())
+            with src2.open("a") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "recorded_at": 1_797_442_081_000_000,
+                            "payload_type": "runtime.session",
+                            "payload": {
+                                "kind": "session_start_intake_v4",
+                                "payload": {"session_metadata": {"workspace_root": "/work/late"}},
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            sync.stage(state, (sync.Source("muse", sessions),), hooks)
+            self.assertFalse((state / sync.STAGE / "muse" / "-unknown" / f"{sid2}.jsonl").exists())
+            self.assertTrue(
+                (state / sync.STAGE / "muse" / "-work-late" / f"{sid2}.jsonl").is_file()
+            )
 
     def test_both_scripts_carry_the_same_config_code(self) -> None:
         def block(path: Path) -> str:

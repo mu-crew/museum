@@ -1,11 +1,11 @@
 ---
 name: museum
-description: Museum, the archive of all past agent sessions (pi, Claude Code, Codex, cursor-agent) from every machine. Use when the user refers to earlier work ("we did X before", "what did we decide about Y", "find the session where…", "prior art"), or when past sessions would help answer the question.
+description: Museum, the archive of all past agent sessions (pi, Claude Code, Codex, Grok Build, Muse Code, and historical cursor-agent) from every machine. Use when the user refers to earlier work ("we did X before", "what did we decide about Y", "find the session where…", "prior art"), or when past sessions would help answer the question.
 ---
 
 # Museum
 
-Every machine rsyncs `~/.pi/agent/sessions/`, and filtered copies of `~/.claude/projects/`, `~/.codex/sessions/` and `~/.cursor/projects/*/agent-transcripts/`, into one central store. The store location is the `[store]` table in `~/.config/museum/config.toml`: `path` on `host` over ssh, or a local `path` when there is no `host`. The store is up to 15 minutes behind a session, running or finished. `~/.local/state/museum/state.json` says when this machine last synced and why it failed, if it did.
+Every machine rsyncs `~/.pi/agent/sessions/`, and filtered copies of `~/.claude/projects/`, `~/.codex/sessions/`, Grok Build's `$GROK_HOME/agent-host/sessions/<id>/session.sqlite`, and Muse Code's `~/.local/share/muse/sessions/*/*/*/<id>/session.jsonl`, into one central store. The store location is the `[store]` table in `~/.config/museum/config.toml`: `path` on `host` over ssh, or a local `path` when there is no `host`. The store is up to 15 minutes behind a session, running or finished. `~/.local/state/museum/state.json` says when this machine last synced and why it failed, if it did.
 
 ## Layout
 
@@ -13,11 +13,13 @@ Every machine rsyncs `~/.pi/agent/sessions/`, and filtered copies of `~/.claude/
 <store>/<hostname>/pi/<pi cwd folder>/<ISO timestamp>_<session id>.jsonl
 <store>/<hostname>/claude/<project folder>/<session id>.jsonl      (and <session id>/subagents/)
 <store>/<hostname>/codex/<project folder>/rollout-<timestamp>-<id>.jsonl
-<store>/<hostname>/cursor-agent/<project folder>/<session id>.jsonl
+<store>/<hostname>/grok/<project folder>/<session id>.jsonl
+<store>/<hostname>/muse/<project folder>/<session id>.jsonl
+<store>/<hostname>/cursor-agent/<project folder>/<session id>.jsonl  (historical archives)
 <store>/<hostname>/<harness>/meta/<session id>.json                 (repo, branch, mu agent, workstream)
 ```
 
-`museum-search` reads all of these, and pi files in `pi/` itself, from before pi kept a folder per cwd. A machine that has not synced with museum 0.6 yet still has its pi folders at the top of its folder, `<hostname>/<pi cwd folder>/`, and those are read too. It skips `muse/`, whose format is not known yet: search it with `rg -l` on the store host. claude's and codex's project folders spell the cwd with every non-alphanumeric character as `-`, so `/home/u/proj` is `-home-u-proj`; cursor-agent keeps Cursor's `~/.cursor/projects/` folder name as-is. The filtered copies leave out API request records (and their system prompts), file snapshots, encrypted reasoning, repeated compaction histories and cursor-agent `turn_ended` lines, and cut tool output (and cursor-agent tool inputs) at 64 KB.
+`museum-search` reads all of these, and pi files in `pi/` itself, from before pi kept a folder per cwd. A machine that has not synced with museum 0.6 yet still has its pi folders at the top of its folder, `<hostname>/<pi cwd folder>/`, and those are read too. claude's, codex's, grok's, and muse's project folders spell the cwd with every non-alphanumeric character as `-`, so `/home/u/proj` is `-home-u-proj`; historical cursor-agent archives keep Cursor's `~/.cursor/projects/` folder name as-is. The filtered copies leave out API request records (and their system prompts), file snapshots, encrypted reasoning, repeated compaction histories, grok opaque signatures / duplicate `experimental_content`, muse runtime/hook/instruction boilerplate, and historical cursor-agent `turn_ended` lines, and cut tool output (and cursor-agent tool inputs) at 64 KB.
 
 The path records the machine, the project, and the start time. Pi encodes the cwd folder by replacing `/` with `-`, so `/Users/x/hacking/hail` is stored as `--Users-x-hacking-hail--`. mu agents run in worktrees such as `--…-.local-state-mu-workspaces-hail-worker-1--`, and those folders still contain the project name. Newer sessions also have a meta record in `<hostname>/<harness>/meta/` (pi sessions from before 0.6: a `museum` custom entry inside the session) that records the git repo, branch, commit and mu workstream.
 
@@ -31,8 +33,8 @@ S=<this skill's folder>/scripts/museum-search
 
 It reads the config, reaches an ssh store in one ssh call, and needs no quoting from you: pass `TERM` as a plain argument.
 
-1. **Triage.** Run `"$S" find TERM [PROJECT]`. `TERM` is a case-insensitive literal. `PROJECT` narrows the search to store folders whose name contains it, pi's, claude's, codex's and cursor-agent's. Put `--` before a `TERM` or `PROJECT` that starts with `-`, such as a claude project folder: `"$S" find -- TERM -home-u-proj`. Each session prints as one block: the start time, the host (and the harness, for non-pi), the project, how many turns and tool entries mention `TERM`, the store path, the first user message, and the first mention in conversation text. Sessions where a user or assistant turn says `TERM` come before sessions where only tool output does. Matches only in the recorded system prompt (AGENTS.md, docs, skills) are dropped, and so is your own session. Within each group, project folders come before mu workspace folders, then the sessions that discuss `TERM` in the most turns, because the session that debated a topic holds the decision. `--newest` orders by date instead, for "what is the latest on X". When conversation matches fill the listing, the header says `tool output not searched`: those sessions would rank below every one shown. The first search on a store builds an index of conversation text and can take a minute. `--limit N` shows more than 20 sessions. Pick sessions by their first user message, which says what the session was for.
-2. **Read.** Run `"$S" show FILE --users` for the session's arc: every user turn, one line each. A short or numbered reply ("1", "q6 1, q7 1") comes with the end of the assistant turn it answers, which usually holds the question and the recommendation. Then run `"$S" show FILE TERM` to print only the turns that mention `TERM`, each with the turn either side. A word from the arc, such as `DECISIONS` or a rejected option, makes a good `TERM`. `"$S" show FILE` prints the whole conversation, which can be long. Tool calls and outputs are left out. A claude, codex or cursor-agent session reads the same way as pi's: claude's reply split over several lines, and codex's split over several items, each print as one turn.
+1. **Triage.** Run `"$S" find TERM [PROJECT]`. `TERM` is a case-insensitive literal. `PROJECT` narrows the search to store folders whose name contains it across pi, claude, codex, grok, muse, and historical cursor-agent archives. Put `--` before a `TERM` or `PROJECT` that starts with `-`, such as a claude project folder: `"$S" find -- TERM -home-u-proj`. Each session prints as one block: the start time, the host (and the harness, for non-pi), the project, how many turns and tool entries mention `TERM`, the store path, the first user message, and the first mention in conversation text. Sessions where a user or assistant turn says `TERM` come before sessions where only tool output does. Matches only in the recorded system prompt (AGENTS.md, docs, skills) are dropped, and so is your own session. Within each group, project folders come before mu workspace folders, then the sessions that discuss `TERM` in the most turns, because the session that debated a topic holds the decision. `--newest` orders by date instead, for "what is the latest on X". When conversation matches fill the listing, the header says `tool output not searched`: those sessions would rank below every one shown. The first search on a store builds an index of conversation text and can take a minute. `--limit N` shows more than 20 sessions. Pick sessions by their first user message, which says what the session was for.
+2. **Read.** Run `"$S" show FILE --users` for the session's arc: every user turn, one line each. A short or numbered reply ("1", "q6 1, q7 1") comes with the end of the assistant turn it answers, which usually holds the question and the recommendation. Then run `"$S" show FILE TERM` to print only the turns that mention `TERM`, each with the turn either side. A word from the arc, such as `DECISIONS` or a rejected option, makes a good `TERM`. `"$S" show FILE` prints the whole conversation, which can be long. Tool calls and outputs are left out. A claude, codex, grok, muse, or historical cursor-agent session reads the same way as pi's: claude's reply split over several lines, codex's split over several items, and muse's split over response events each print as one turn.
 3. **Find the decision.** Decisions show up as user turns that choose or reject something ("X is out", "go with Y", "lets do it"), and as the assistant turn just before them. Search again with a term from that exchange, and keep going until you can name the session file, date, and host behind the answer.
 
 The newest sessions from this machine may exist only in `~/.pi/agent/sessions/`. Search there with `rg -l -i -F TERM ~/.pi/agent/sessions`.
@@ -63,18 +65,21 @@ listed session with `show FILE TERM`. Both commands share filters:
 gives structured reports. Consult `--help` for argument details.
 
 Role comes from museum metadata, not prompt text: pi's `museum` entry, or
-the meta record `museum hook` wrote for a claude, codex or cursor-agent
-session. Missing metadata is `other`, metadata without an agent is `main`.
-Model time includes harness gaps, not just provider inference. Model/tool
-wall spans split across UTC windows. `--since`/`--until` select session-start
-date cohorts (a pi file's name, else its first record or cursor-agent mtime),
-not event-time slices; a selected session can contribute to later windows.
+the meta record `museum hook` wrote for a claude, codex, grok, muse, or
+historical cursor-agent session. Missing metadata is `other`, metadata without
+an agent is `main`. Model time includes harness gaps, not just provider
+inference. Model/tool wall spans split across UTC windows. `--since`/`--until`
+select session-start date cohorts (a pi file's name, else its first record or
+grok/cursor-agent mtime), not event-time slices; a selected session can
+contribute to later windows.
 
 All formats count alike: messages and calls are counted after merging
-claude's lines by `message.id` and codex's records by `call_id`. Tool names
-are lowercased, and every harness's shell tool is `bash` (including
-cursor-agent's `Shell`). codex records each command's wall time and exit
-code; claude's and cursor-agent's call durations are estimates.
+claude's lines by `message.id`, codex's records by `call_id`, and muse's
+response events by `response_id`. Tool names are lowercased, and every
+harness's shell tool is `bash` (including grok's and cursor-agent's `Shell`).
+codex and single-result claude calls record measured `durationMs` (codex also
+records exit code); grok's, muse's, and cursor-agent's call durations are
+estimates.
 
 Call rows carry `duration_source`: `durationMs` is measured; `estimated` is
 a call-to-result gap, also marked in text. Several calls can share one

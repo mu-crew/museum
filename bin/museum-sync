@@ -299,15 +299,20 @@ def pi_sessions(env: Mapping[str, str]) -> Path:
 
 
 def harness_sources(env: Mapping[str, str]) -> tuple[Source, ...]:
-    """Where claude, codex and grok keep sessions, honouring their own
-    home variables. Muse Code's store is not known yet."""
+    """Where claude, codex, grok, and muse keep sessions, honouring their own
+    home/data variables."""
     claude = Path(env.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     codex = Path(env.get("CODEX_HOME") or HOME / ".codex")
     grok = Path(env.get("GROK_HOME") or HOME / ".grok")
+    muse_data = Path(
+        env.get("MUSE_DATA_DIR")
+        or (Path(env.get("XDG_DATA_HOME") or HOME / ".local/share") / "muse")
+    )
     return (
         Source("claude", claude / "projects"),
         Source("codex", codex / "sessions"),
         Source("grok", grok / "agent-host" / "sessions"),
+        Source("muse", muse_data / "sessions"),
     )
 
 
@@ -504,6 +509,31 @@ CLAUDE_DROP = frozenset({"file-history-snapshot"})
 CODEX_DROP = frozenset({"encrypted_content", "guardian_history", "replacement_history"})
 # codex: the payload fields that carry a tool's output.
 CODEX_OUTPUT = ("output", "aggregated_output", "formatted_output", "stdout", "stderr")
+# muse: event-sourced session.jsonl carries 65 KB system prompts, encrypted
+# reasoning, hook spam, and MCP catalogs. Keep only session metadata, user
+# intents, assistant messages/tool calls/results, reasoning summaries, and
+# model_completed records; drop everything else before parsing JSON.
+MUSE_KEEP_BYTES = (
+    b'"runtime.user_intent.accepted"',
+    b'"assistant_message_committed"',
+    b'"assistant_tool_calls_committed"',
+    b'"tool_result_batch_committed"',
+    b'"reasoning_summary_committed"',
+    b'"model_completed"',
+    b'"session_start_intake_v',
+    b'"runtime.session_start.intake_v3"',
+    b'"runtime.session.metadata"',
+    b'"session.workspace_branch.observed"',
+)
+MUSE_RUN_EVENT_KEEP = frozenset(
+    {
+        "assistant_message_committed",
+        "assistant_tool_calls_committed",
+        "tool_result_batch_committed",
+        "reasoning_summary_committed",
+        "model_completed",
+    }
+)
 # A line can need the filter only if it is long or names what it drops, so the
 # rest are copied without parsing.
 MARKERS = {
@@ -569,13 +599,45 @@ def filter_entry(harness: str, entry: object) -> tuple[bool, bool]:
         changed = strip(entry, CODEX_DROP)
         for key in CODEX_OUTPUT:
             capped(entry.get("payload"), key)
+    elif harness == "muse":
+        pt = entry.get("payload_type")
+        pl = entry.get("payload")
+        if not isinstance(pt, str) or not isinstance(pl, dict):
+            return False, False
+        if pt in (
+            "runtime.user_intent.accepted",
+            "runtime.session.metadata",
+            "session.workspace_branch.observed",
+        ):
+            pass
+        elif pt == "runtime.session_start.intake_v3" or (
+            pt == "runtime.session" and str(pl.get("kind", "")).startswith("session_start_intake_v")
+        ):
+            inner = pl.get("payload")
+            sm = inner.get("session_metadata") if isinstance(inner, dict) else None
+            if isinstance(sm, dict) and "activation" in sm:
+                del sm["activation"]
+                changed = True
+        elif pt == "runtime.session" and pl.get("kind") == "run":
+            ev = pl.get("event")
+            if not isinstance(ev, dict) or ev.get("kind") not in MUSE_RUN_EVENT_KEEP:
+                return False, False
+            if ev.get("kind") == "tool_result_batch_committed":
+                for res in ev.get("results") if isinstance(ev.get("results"), list) else ():
+                    capped(res, "text")
+        else:
+            return False, False
     return True, changed
 
 
 def filter_line(harness: str, line: bytes) -> bytes | None:
-    """One JSONL line as the store keeps it, or None to drop it. A line that is
-    not JSON is kept as it is: this is a backup."""
-    if len(line) <= CAP and not any(m in line for m in MARKERS[harness]):
+    """One JSONL line as the store keeps it, or None to drop it. For claude and
+    codex a non-JSON line is kept as-is; for muse only lines matching
+    MUSE_KEEP_BYTES are parsed and kept."""
+    if harness == "muse":
+        if not any(m in line for m in MUSE_KEEP_BYTES):
+            return None
+    elif len(line) <= CAP and not any(m in line for m in MARKERS[harness]):
         return line
     # RecursionError: nested too deep to parse or walk, which no harness writes.
     try:
@@ -615,6 +677,37 @@ def codex_project(src: Path) -> str | None:
     return slug(cwd) if isinstance(cwd, str) and cwd else "-unknown"
 
 
+def muse_project(src: Path) -> str | None:
+    """A Muse Code session's project folder, from workspace_root in its early
+    metadata/intake events. None while the first line is still being written."""
+    saw_line = False
+    with src.open("rb") as f:
+        for n, line in enumerate(f):
+            if n >= 100 or not line.endswith(b"\n"):
+                break
+            saw_line = True
+            if b"workspace_root" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            pl = rec.get("payload")
+            if not isinstance(pl, dict):
+                continue
+            cwd = None
+            inner = pl.get("payload")
+            if isinstance(inner, dict) and isinstance(inner.get("session_metadata"), dict):
+                cwd = inner["session_metadata"].get("workspace_root")
+            elif isinstance(pl.get("record"), dict):
+                cwd = pl["record"].get("workspace_root")
+            if isinstance(cwd, str) and cwd:
+                return slug(cwd)
+    return "-unknown" if saw_line else None
+
+
 def destination(source: Source, src: Path) -> str | None:
     """Where a source file's filtered copy goes, under the stage folder."""
     if source.harness == "codex":
@@ -626,6 +719,14 @@ def destination(source: Source, src: Path) -> str | None:
             return None
         project = grok_project(src.parent)
         return f"grok/{project}/{src.parent.name}.jsonl"
+    if source.harness == "muse":
+        # YYYY/MM/DD/<id>/session.jsonl → muse/<slug(workspace_root)>/<id>.jsonl
+        if src.name != "session.jsonl" or any(
+            p.startswith(".") for p in src.relative_to(source.root).parts
+        ):
+            return None
+        project = muse_project(src)
+        return None if project is None else f"muse/{project}/{src.parent.name}.jsonl"
     # claude's own folders are already per project; subagents stay beside
     # their session, in <uuid>/subagents/.
     return f"{source.harness}/{src.relative_to(source.root).as_posix()}"
@@ -958,6 +1059,17 @@ def stage(state: Path, sources: tuple[Source, ...], hooks: Path) -> None:
                     if dest is None:
                         continue
                     cur = {"pos": 0, "out": 0, "dest": dest}
+                elif source.harness == "muse" and str(cur.get("dest", "")).startswith(
+                    "muse/-unknown/"
+                ):
+                    resolved = destination(source, src)
+                    if resolved and resolved != cur["dest"]:
+                        old_out = root / str(cur["dest"])
+                        new_out = root / resolved
+                        if old_out.exists():
+                            new_out.parent.mkdir(parents=True, exist_ok=True)
+                            old_out.replace(new_out)
+                        cur = {**cur, "dest": resolved}
                 cursors[key] = extend(source.harness, src, root / str(cur["dest"]), cur)
             except Exception as e:  # noqa: BLE001 (one bad file must not stop the rest)
                 print(f"museum: skipped {src}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -1983,10 +2095,12 @@ def timer_env(env: Mapping[str, str]) -> dict[str, str]:
         out["MUSEUM_STATE_DIR"] = env["MUSEUM_STATE_DIR"]
     for name in (
         "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
         "PI_SESSIONS_DIR",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "GROK_HOME",
+        "MUSE_DATA_DIR",
     ):
         if env.get(name):
             out[name] = env[name]

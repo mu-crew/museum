@@ -44,7 +44,8 @@ folders whose name contains it. FILE is a path relative to the store, as `find`
 prints it. Put -- before a TERM, PROJECT or FILE that starts with -, as claude's
 and codex's project folders do: find -- TERM -home-u-proj.
 
-Every command reads pi, Claude Code, Codex and cursor-agent sessions alike: each
+Every command reads pi, Claude Code, Codex, Grok Build, Muse Code, and
+historical cursor-agent sessions alike: each
 format has a normaliser to one stream of user and assistant messages, tool calls
 and tool results. Messages and calls are counted after merging, so claude's one
 line per content block counts as one message, and codex's records of one call as
@@ -141,8 +142,6 @@ def tier(line: str) -> int:
 #   <host>/cursor-agent/<project>/<id>.jsonl               cursor-agent
 #   <host>/<harness>/meta/<id>.json                        `museum hook`'s record
 #
-# muse's session format is not known yet: its folder stays out of every
-# command, and rg on the store still finds it.
 HARNESS_FOLDERS = frozenset({"claude", "codex", "cursor-agent", "grok", "muse", "pi"})
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -178,7 +177,7 @@ class Session(NamedTuple):
             and parts[-1].startswith("agent-")
         )
         if (
-            top in ("claude", "codex", "cursor-agent", "grok")
+            top in ("claude", "codex", "cursor-agent", "grok", "muse")
             and parts[2] != "meta"
             and (n == 4 or subagent)
         ):
@@ -205,7 +204,7 @@ class Session(NamedTuple):
         parts = self.path.split("/")
         if self.harness == "pi":
             return [self.id()]
-        if self.harness in ("claude", "cursor-agent", "grok"):
+        if self.harness in ("claude", "cursor-agent", "grok", "muse"):
             return [parts[3].removesuffix(".jsonl")]
         if self.harness != "codex":
             return []
@@ -288,18 +287,12 @@ SHELLS = frozenset({"bash", "shell", "shell_command", "exec_command", "local_she
 
 def discover() -> list[Session]:
     """Every session in the store, in path order. Dot folders (the index)
-    and muse's folder are skipped; links are not followed."""
+    are skipped; links are not followed."""
     out = []
     for root, dirs, files in os.walk("."):
         rel = root.removeprefix(".").removeprefix("/")
         depth = rel.count("/") + 1 if rel else 0
-        dirs[:] = [
-            d
-            for d in dirs
-            if not d.startswith(".")
-            and not (depth == 1 and d == "muse")
-            and not (depth == 2 and d == "meta")
-        ]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not (depth == 2 and d == "meta")]
         for f in files:
             s = Session.parse(f"{rel}/{f}" if rel else f)
             if s is not None:
@@ -778,6 +771,179 @@ def grok_stream(
     return out
 
 
+def muse_entries(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """One Muse Code session.jsonl record in pi's shape."""
+    pt, pl = entry.get("payload_type"), entry.get("payload")
+    if not isinstance(pt, str) or not isinstance(pl, dict):
+        return []
+    t = stamp(entry)
+    ts = t.isoformat().replace("+00:00", "Z") if t is not None else None
+    if pt == "runtime.session.metadata" or pt == "session.workspace_branch.observed":
+        rec = pl.get("record")
+        cwd = rec.get("workspace_root") if isinstance(rec, dict) else None
+        out_meta: list[dict[str, Any]] = []
+        if isinstance(cwd, str):
+            out_meta.append({"type": "session", "cwd": cwd, "timestamp": ts})
+        if isinstance(rec, dict) and isinstance(rec.get("model_id"), str):
+            out_meta.append({"type": "model", "model": rec["model_id"]})
+        return out_meta
+    if pt == "runtime.session_start.intake_v3" or (
+        pt == "runtime.session" and str(pl.get("kind", "")).startswith("session_start_intake_v")
+    ):
+        inner = pl.get("payload")
+        sm = inner.get("session_metadata") if isinstance(inner, dict) else None
+        cwd = sm.get("workspace_root") if isinstance(sm, dict) else None
+        out_intake: list[dict[str, Any]] = []
+        if isinstance(cwd, str):
+            out_intake.append({"type": "session", "cwd": cwd, "timestamp": ts})
+        if isinstance(sm, dict) and isinstance(sm.get("model_id"), str):
+            out_intake.append({"type": "model", "model": sm["model_id"]})
+        return out_intake
+    if pt == "runtime.user_intent.accepted":
+        said: list[dict[str, Any]] = []
+        blocks = pl.get("refill_blocks")
+        if isinstance(blocks, list):
+            for b in blocks:
+                if (
+                    isinstance(b, dict)
+                    and b.get("kind") == "text"
+                    and isinstance(b.get("text"), str)
+                ):
+                    said.append({"type": "text", "text": b["text"]})
+        if not said and isinstance(pl.get("model_messages"), list):
+            for m in pl["model_messages"]:
+                if isinstance(m, dict) and isinstance(m.get("content"), list):
+                    for b in m["content"]:
+                        if isinstance(b, dict) and isinstance(b.get("text"), str):
+                            said.append({"type": "text", "text": b["text"]})
+        if not said:
+            return []
+        msg = message(ts, "user", said)
+        if isinstance(pl.get("intent_id"), str):
+            msg["id"] = pl["intent_id"]
+        return [msg]
+    if pt != "runtime.session" or pl.get("kind") != "run":
+        return []
+    ev = pl.get("event")
+    if not isinstance(ev, dict):
+        return []
+    ek = ev.get("kind")
+    resp_id = ev.get("response_id")
+    turn_id = resp_id if isinstance(resp_id, str) and resp_id else ev.get("message_id")
+    if ek == "assistant_message_committed":
+        txt = ev.get("text")
+        if isinstance(txt, str) and txt:
+            msg = message(
+                ts,
+                "assistant",
+                [{"type": "text", "text": txt}],
+                _response_id=resp_id,
+            )
+            if isinstance(turn_id, str):
+                msg["id"] = turn_id
+            return [msg]
+        return []
+    if ek == "reasoning_summary_committed":
+        txt = ev.get("text")
+        if isinstance(txt, str) and txt:
+            msg = message(
+                ts,
+                "assistant",
+                [{"type": "thinking", "thinking": txt}],
+                _response_id=resp_id,
+            )
+            if isinstance(turn_id, str):
+                msg["id"] = turn_id
+            return [msg]
+        return []
+    if ek == "assistant_tool_calls_committed":
+        calls: list[dict[str, Any]] = []
+        for tc in ev.get("tool_calls") if isinstance(ev.get("tool_calls"), list) else ():
+            if not isinstance(tc, dict):
+                continue
+            raw_args = tc.get("args")
+            args: Any = raw_args
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args)
+                except ValueError:
+                    args = raw_args
+            calls.append(
+                {
+                    "type": "toolCall",
+                    "id": tc.get("call_id") or tc.get("id"),
+                    "name": tool_name(tc.get("name")),
+                    "arguments": args,
+                    "timestamp": ts,
+                }
+            )
+        if not calls:
+            return []
+        msg = message(ts, "assistant", calls, _response_id=resp_id)
+        if isinstance(turn_id, str):
+            msg["id"] = turn_id
+        return [msg]
+    if ek == "tool_result_batch_committed":
+        out: list[dict[str, Any]] = []
+        for r in ev.get("results") if isinstance(ev.get("results"), list) else ():
+            if not isinstance(r, dict):
+                continue
+            out.append(
+                message(
+                    ts,
+                    "toolResult",
+                    texts(r.get("text")),
+                    toolCallId=r.get("tool_call_id"),
+                    isError=r.get("is_error") is True,
+                )
+            )
+        return out
+    if ek == "model_completed":
+        model = ev.get("model")
+        return [{"type": "model", "model": model}] if isinstance(model, str) else []
+    return []
+
+
+def muse_stream(records: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A Muse Code session in pi's shape: deduplicate session header, merge
+    assistant blocks sharing a response_id, and attach model from
+    session metadata and model_completed (which can arrive before tool calls)."""
+    out: list[dict[str, Any]] = []
+    seen_session = False
+    by_resp: dict[str, dict[str, Any]] = {}
+    last_assistant: dict[str, Any] | None = None
+    current_model: str | None = None
+    for record in records:
+        for entry in muse_entries(record):
+            kind = entry.get("type")
+            if kind == "session":
+                if not seen_session:
+                    seen_session = True
+                    out.append(entry)
+                continue
+            if kind == "model":
+                current_model = entry["model"]
+                if last_assistant is not None and not last_assistant["message"].get("model"):
+                    last_assistant["message"]["model"] = current_model
+                continue
+            msg = entry.get("message") if kind == "message" else None
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                rid = msg.pop("_response_id", None)
+                if isinstance(rid, str) and rid in by_resp:
+                    by_resp[rid]["message"]["content"].extend(msg["content"])
+                    if current_model and not by_resp[rid]["message"].get("model"):
+                        by_resp[rid]["message"]["model"] = current_model
+                    last_assistant = by_resp[rid]
+                    continue
+                if current_model and not msg.get("model"):
+                    msg["model"] = current_model
+                if isinstance(rid, str):
+                    by_resp[rid] = entry
+                last_assistant = entry
+            out.append(entry)
+    return out
+
+
 def cursor_stream(
     records: Iterable[dict[str, Any]], base: datetime | None = None
 ) -> list[dict[str, Any]]:
@@ -895,7 +1061,7 @@ def stream(s: Session) -> Iterator[dict[str, Any]]:
         stream_fn = grok_stream if s.harness == "grok" else cursor_stream
         merged = stream_fn(entries(path), base=base)
     else:
-        streams = {"claude": claude_stream, "codex": codex_stream}
+        streams = {"claude": claude_stream, "codex": codex_stream, "muse": muse_stream}
         merged = streams[s.harness](entries(path))
     meta = record(s)
     if meta:
@@ -917,6 +1083,7 @@ def normalised(harness: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
         "codex": codex_entries,
         "cursor-agent": cursor_entries,
         "grok": grok_entries,
+        "muse": muse_entries,
     }
     return entries_fn[harness](entry)
 
@@ -1445,10 +1612,11 @@ def summarize_normalised(s: Session, path: Path, term: str) -> Summary:
     hits: set[str] = set()
     others: set[str] = set()  # replies that mention TERM outside their text
     tool, first, match, fallback = 0, "", "", ""
+    user_hint = '"runtime.user_intent.accepted"' if s.harness == "muse" else '"user"'
     with path.open(encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f):
             mentions = raw in line.lower()
-            if not (mentions or (not first and '"user"' in line)):
+            if not (mentions or (not first and user_hint in line)):
                 continue
             entry = loads(line)
             got = classify(s.harness, entry, term) if mentions else None
@@ -1759,14 +1927,20 @@ def role_of(meta: dict[str, Any]) -> str:
 
 def stamp(entry: dict[str, Any]) -> datetime | None:
     ts = entry.get("timestamp")
-    if not isinstance(ts, str):
-        return None
-    try:
-        # Not datetime.fromisoformat(ts) alone: the store host may run a python3
-        # older than 3.11, whose fromisoformat rejects a trailing Z.
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))  # noqa: FURB162
-    except ValueError:
-        return None
+    if isinstance(ts, str):
+        try:
+            # Not datetime.fromisoformat(ts) alone: the store host may run a python3
+            # older than 3.11, whose fromisoformat rejects a trailing Z.
+            return datetime.fromisoformat(ts.replace("Z", "+00:00"))  # noqa: FURB162
+        except ValueError:
+            return None
+    recorded = entry.get("recorded_at")
+    if isinstance(recorded, int) and not isinstance(recorded, bool) and recorded > 10**14:
+        try:
+            return datetime.fromtimestamp(recorded / 1_000_000, tz=timezone.utc)  # noqa: UP017
+        except (OverflowError, ValueError, OSError):
+            return None
+    return None
 
 
 def iso(t: datetime) -> str:

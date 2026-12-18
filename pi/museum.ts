@@ -5,7 +5,7 @@
  * session start it runs `museum hook pi` with the payload the other harnesses
  * send (hook_event_name, session_id, cwd). museum-sync writes the meta record,
  * the session's repo and mu identity, as it does for claude, codex and
- * cursor-agent, from inside this pi's process tree, which is the only place
+ * grok, muse, from inside this pi's process tree, which is the only place
  * mu's anchor and environment can be read.
  *
  * Nothing here syncs. `museum tick`, from the timer or tmux, syncs whatever
